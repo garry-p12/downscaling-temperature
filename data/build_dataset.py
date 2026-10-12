@@ -171,11 +171,35 @@ def _truth_aorc(cfg, tgrid: TargetGrid) -> xr.Dataset:
 
 
 def _truth_prism(cfg, tgrid: TargetGrid) -> xr.Dataset:
-    """PRISM daily 4 km tmean BIL grids -> area-averaged onto the 10 km grid.
+    """PRISM daily 4 km tmean grids -> area-averaged onto the target grid.
 
-    NOTE: PRISM tmean is (tmin + tmax) / 2, not the mean of the diurnal cycle,
-    so it carries a small systematic offset relative to POWER T2M. Fine as a
-    cross-check; prefer AORC when you care about absolute bias.
+    TWO WAYS THIS PRODUCT IS NOT ON THE SAME FOOTING AS THE OTHERS, both
+    measured, both large enough to invalidate a naive comparison:
+
+    1. THE CLOCK. A PRISM daily grid covers the 24 h ENDING AT 12 UTC, while
+       POWER, AORC and a station daily mean all cover the calendar day. This
+       function labels PRISM day D with calendar day D, which is what the file
+       is named and the only thing it can do -- but the fields are then offset
+       by twelve hours, and no integer-day shift repairs a half-day offset.
+       Measured against 44 thermometers in 2023:
+
+           PRISM vs calendar-day mean       1.9963 degC
+           PRISM vs 12 UTC-window mean      0.9337
+           PRISM vs 12 UTC-window midrange  0.5467   <- its real skill
+           (AORC vs calendar-day mean       0.5736)
+
+       The same offset shows up in the domain daily mean, which disagrees with
+       AORC by 1.46 degC RMS at daily resolution and only 0.51 at monthly,
+       exactly as a window offset must.
+
+    2. THE STATISTIC. PRISM tmean is (tmin + tmax) / 2, not the mean of the
+       diurnal cycle. That is the difference between the second and third rows
+       above -- another 0.39 degC.
+
+    So a store built from this function is fine for CLIMATOLOGY and for
+    monthly or longer aggregates, and is NOT day-matched to the other
+    products. Do not score a day-matched model against it, and do not read a
+    daily PRISM-vs-AORC difference as either one's error.
     """
     import pandas as pd
 
@@ -197,15 +221,28 @@ def _truth_prism(cfg, tgrid: TargetGrid) -> xr.Dataset:
             f"No PRISM {var} day folders in {root}. Run: "
             f"python -m data.download_prism --start ... --end ... --res {res}")
 
-    fields, times = [], []
+    fields, times, skipped = [], [], 0
     for d in day_dirs:
-        bils = sorted(d.glob("*.bil"))
-        if not bils:
-            print(f"[prism] no .bil in {d}, skipping")
+        # .tif FIRST: the NACSE service now ships GeoTIFF, and the old .bil-only
+        # glob silently skipped every day of a current download, leaving an
+        # empty list for xr.concat to fail on with nothing naming the cause.
+        # .bil is kept so archives downloaded before the switch still build.
+        rasters = sorted(d.glob("*.tif")) or sorted(d.glob("*.bil"))
+        if not rasters:
+            skipped += 1
             continue
-        # 'average' = area-weighted aggregation 4 km -> 10 km.
-        fields.append(raster_to_target(str(bils[0]), tgrid, "average"))
+        # 'average' = area-weighted aggregation of the 4 km source.
+        fields.append(raster_to_target(str(rasters[0]), tgrid, "average"))
         times.append(pd.Timestamp(d.name))
+    if not fields:
+        raise FileNotFoundError(
+            f"{len(day_dirs)} PRISM day folders under {root} but none held a "
+            f".tif or .bil raster")
+    if skipped:
+        print(f"[prism] {skipped}/{len(day_dirs)} day folders had no raster")
+    print("[prism] WARNING: PRISM days end at 12 UTC and tmean is "
+          "(tmin+tmax)/2; this store is NOT day-matched to POWER/AORC. "
+          "See _truth_prism.__doc__ before comparing at daily resolution.")
     da = xr.concat(fields, dim=pd.DatetimeIndex(times, name="time")).rename("tmp")
     return xr.merge([da])
 
