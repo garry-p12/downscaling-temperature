@@ -242,9 +242,21 @@ def fil(out, pts, vals, lon_t, lat_t):
 
 def raster_to_target(path: str, tgrid: TargetGrid,
                      resampling: str = "bilinear") -> xr.DataArray:
-    """Reproject a GeoTIFF (DEM / land cover) onto the target grid."""
-    import rioxarray  # noqa: F401
+    """Reproject a GeoTIFF (DEM / land cover) onto the target grid.
+
+    rioxarray is preferred but optional. It is not in every environment this
+    runs in -- a Vista build died here with ModuleNotFoundError after the
+    download and coarse-field steps had already succeeded -- and the operation
+    is a plain rasterio.warp.reproject underneath, which IS always available
+    because the covariate path uses it directly. So fall back rather than
+    making a convenience wrapper a hard dependency of the whole build.
+    """
     from rasterio.enums import Resampling
+
+    try:
+        import rioxarray  # noqa: F401
+    except ModuleNotFoundError:
+        return _raster_to_target_rasterio(path, tgrid, resampling)
 
     da = xr.open_dataarray(path, engine="rasterio").squeeze()
     da = da.rio.reproject(
@@ -254,6 +266,27 @@ def raster_to_target(path: str, tgrid: TargetGrid,
         resampling=getattr(Resampling, resampling),
     )
     return da.assign_coords(y=("y", tgrid.y), x=("x", tgrid.x))
+
+
+def _raster_to_target_rasterio(path: str, tgrid: TargetGrid,
+                               resampling: str) -> xr.DataArray:
+    """The same reprojection through rasterio alone."""
+    import rasterio
+    from rasterio.enums import Resampling
+    from rasterio.warp import reproject
+
+    with rasterio.open(path) as src:
+        a = src.read(1).astype("float32")
+        if src.nodata is not None:
+            a[a == src.nodata] = np.nan
+        out = np.full(tgrid.shape, np.nan, dtype="float32")
+        reproject(source=a, destination=out,
+                  src_transform=src.transform, src_crs=src.crs,
+                  dst_transform=_affine(tgrid), dst_crs=tgrid.crs,
+                  src_nodata=np.nan, dst_nodata=np.nan,
+                  resampling=getattr(Resampling, resampling))
+    return xr.DataArray(out, dims=["y", "x"],
+                        coords={"y": tgrid.y, "x": tgrid.x})
 
 
 def _affine(tgrid: TargetGrid):
