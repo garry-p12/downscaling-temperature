@@ -31,6 +31,32 @@ export DOWNSCALE_MAX_WORKERS=8
 CFG=configs/data_sc_5km.yaml
 STORE=data_store_sc/km5/dataset.zarr
 
+# EXPORTED, not passed to one command. Every data/* module resolves its domain
+# and store_root through load_config("data"), which falls back to
+# configs/data.yaml - the COLORADO prototype - when this is unset. The first
+# run of this script set it only on the build step, so the download step
+# cheerfully fetched five years of Colorado AORC into data_store/ and the build
+# then failed for unrelated reasons. A wrong domain does not look like an
+# error; it looks like a successful download of the wrong thing.
+export DOWNSCALE_CONFIG_data="$CFG"
+
+# Fail loudly if that resolution is not what we think it is, before anything
+# downloads or writes.
+$PYTHON - <<'EOF' || exit 1
+import sys
+sys.path.insert(0, ".")
+from common import load_config
+from common.grid import build_target_grid
+c = load_config("data")
+g = build_target_grid(c["domain"], c["grid"])
+name, res, shape = c["domain"]["name"], c["grid"]["target_res_m"], g.shape
+print(f"[guard] domain={name} res={res} grid={shape} truth={c['truth_source']} "
+      f"store={c['dataset']['out_zarr']}")
+assert name == "southcentral", f"wrong domain: {name}"
+assert res == 5000, f"wrong resolution: {res}"
+assert shape == (185, 200), f"wrong grid: {shape}"
+EOF
+
 # ---- 1. AORC 2019-2023 -----------------------------------------------------
 # All five years are already here (verified 1,826 days, 2019-01-01..2023-12-31),
 # so this is a no-op that re-checks rather than re-downloads: download_aorc
