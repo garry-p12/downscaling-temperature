@@ -38,6 +38,76 @@ import numpy as np
 from evaluation.texture import DEFAULT_EDGES_KM, decompose_bands
 
 
+def fit_error_model(pred: np.ndarray, truth: np.ndarray, mask: np.ndarray,
+                    dx_km: float, edges_km=DEFAULT_EDGES_KM) -> dict:
+    """Every component of the error, so the ensemble can represent all of them.
+
+    The first attempt at this perturbed only the fine-scale bands and came out
+    25x under-dispersed at stations. The reason was not subtle: by the error
+    budget, roughly half of the variance is a SPATIALLY UNIFORM daily offset
+    and most of the rest sits at scales coarser than the finest bands. An
+    ensemble that perturbs texture alone cannot be dispersed enough anywhere,
+    because texture is not where the error lives.
+
+    So the residual is split the way the budget splits it, and each piece gets
+    its own spread:
+
+        offset     one number per day, uniform in space
+        bands      the day-to-day part of each scale band
+        coarse     whatever is left above the coarsest band edge
+
+    Fitted on TRAINING days over cells the model did not train on, for the
+    same reason the amplitude gains are: the error is an out-of-sample
+    quantity and in-sample cells understate it.
+    """
+    r = truth - pred
+    mu = r[:, mask].mean(1)                     # the uniform daily offset
+    rest = r - mu[:, None, None]
+    bands, coarse = decompose_bands(rest, dx_km, edges_km)
+    return {
+        "offset_sd": float(np.std(mu)),
+        "band_sds": [float(np.nanstd((b - b.mean(0))[:, mask])) for b in bands],
+        "coarse_sd": float(np.nanstd((coarse - coarse.mean(0))[:, mask])),
+        "edges_km": tuple(edges_km),
+    }
+
+
+def sample_error(shape, model: dict, dx_km: float, rng) -> np.ndarray:
+    """One realisation of the full error: offset + bands + coarse."""
+    T = shape[0]
+    out = np.repeat(rng.standard_normal(T).astype("float32")[:, None, None]
+                    * model["offset_sd"], 1, axis=0) * np.ones(shape, "float32")
+    edges = model["edges_km"]
+    out = out + sample_noise(shape, model["band_sds"], dx_km, rng, edges)
+    if model["coarse_sd"] > 0:
+        # Smoothed white noise, with the smoothing length set by the SCALE the
+        # component represents rather than by the high-pass cut-off that
+        # DEFINED it. Those differ by about 5x, and using the cut-off produced
+        # a "160 km+" field with a 30 km correlation length: it carried the
+        # right total variance into the wrong scales and inflated the
+        # structure function at 0-30 km by more than the real fine-scale bands
+        # did. The coarse residual is a gradient across the box; it should
+        # look like one.
+        from scipy.ndimage import gaussian_filter
+        sig = max(1.0, edges[-1] / dx_km)
+        white = rng.standard_normal(shape).astype("float32")
+        c = np.empty_like(white)
+        for k in range(shape[0]):
+            c[k] = gaussian_filter(white[k], sig, mode="nearest")
+        sd = float(c.std())
+        if sd > 0:
+            out = out + (model["coarse_sd"] / sd) * c
+    return out
+
+
+def make_full_ensemble(pred: np.ndarray, model: dict, dx_km: float,
+                       n_members: int, seed: int = 0) -> np.ndarray:
+    """(M, T, H, W) ensemble perturbing every error component."""
+    rng = np.random.default_rng(seed)
+    return np.stack([pred + sample_error(pred.shape, model, dx_km, rng)
+                     for _ in range(n_members)])
+
+
 def fit_residual_bands(pred: np.ndarray, truth: np.ndarray, mask: np.ndarray,
                        dx_km: float, edges_km=DEFAULT_EDGES_KM) -> list[float]:
     """Per-band standard deviation of the residual's day-to-day part.
