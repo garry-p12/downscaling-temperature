@@ -148,11 +148,19 @@ def _truth_aorc(cfg, tgrid: TargetGrid) -> xr.Dataset:
     # a daily store covering the same days, and the resample below would
     # silently average a mixture. A truth field quietly wrong for one month is
     # exactly the kind of error nothing downstream detects.
-    stores = sorted(Path(src["out_dir"]).glob("aorc_*_daily.zarr"))
+    # The daily statistic is part of the target's definition, not a detail.
+    # Tmin is a different downscaling problem from Tmean - it carries 1.7x the
+    # sub-10 km structure and is driven by nocturnal drainage rather than by
+    # the mixed-layer mean - so it gets its own stores and its own config.
+    stat = src.get("daily_stat", "mean")
+    tag = "daily" if stat == "mean" else f"daily{stat}"
+    stores = sorted(Path(src["out_dir"]).glob(f"aorc_*_{tag}.zarr"))
     if not stores:
         raise FileNotFoundError(
-            f"No aorc_*_daily.zarr in {src['out_dir']} "
+            f"No aorc_*_{tag}.zarr in {src['out_dir']}. Build them with "
+            f"python -m data.download_aorc --stat {stat} "
             f"(hourly stores are deliberately not matched)")
+    print(f"[aorc] truth statistic: daily {stat}, {len(stores)} year stores")
     ds = xr.open_mfdataset([str(s) for s in stores], engine="zarr",
                            combine="by_coords")
     tvar = src["variables"][0]

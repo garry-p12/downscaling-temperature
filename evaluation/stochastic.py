@@ -72,8 +72,16 @@ def fit_error_model(pred: np.ndarray, truth: np.ndarray, mask: np.ndarray,
     }
 
 
-def sample_error(shape, model: dict, dx_km: float, rng) -> np.ndarray:
-    """One realisation of the full error: offset + bands + coarse."""
+def sample_error(shape, model: dict, dx_km: float, rng,
+                 day_scale: np.ndarray | None = None) -> np.ndarray:
+    """One realisation of the full error: offset + bands + coarse.
+
+    `day_scale` multiplies the whole error on each day, making the spread
+    flow-dependent. Without it every day gets identical spread, which is
+    over-dispersed on the days the model happens to be right and
+    under-dispersed on the days it is wrong - and pools into a U-shaped rank
+    histogram even when the mean spread is exactly calibrated.
+    """
     T = shape[0]
     out = np.repeat(rng.standard_normal(T).astype("float32")[:, None, None]
                     * model["offset_sd"], 1, axis=0) * np.ones(shape, "float32")
@@ -97,15 +105,46 @@ def sample_error(shape, model: dict, dx_km: float, rng) -> np.ndarray:
         sd = float(c.std())
         if sd > 0:
             out = out + (model["coarse_sd"] / sd) * c
+    if day_scale is not None:
+        out = out * np.asarray(day_scale, dtype="float32")[:, None, None]
     return out
 
 
 def make_full_ensemble(pred: np.ndarray, model: dict, dx_km: float,
-                       n_members: int, seed: int = 0) -> np.ndarray:
+                       n_members: int, seed: int = 0,
+                       day_scale: np.ndarray | None = None) -> np.ndarray:
     """(M, T, H, W) ensemble perturbing every error component."""
     rng = np.random.default_rng(seed)
-    return np.stack([pred + sample_error(pred.shape, model, dx_km, rng)
+    return np.stack([pred + sample_error(pred.shape, model, dx_km, rng, day_scale)
                      for _ in range(n_members)])
+
+
+def fit_day_scale(predictors: dict, err: np.ndarray):
+    """Least squares from cheap daily predictors to that day's error.
+
+    Returns (apply, info). `apply` maps a predictor dict to a multiplicative
+    day scale with mean 1, so it changes WHICH days are uncertain without
+    changing the overall spread, which stays calibrated separately.
+
+    Fitted on validation days. Seed disagreement is deliberately not worth
+    including - measured correlation with the day's error is +0.05, against
+    +0.27 for the magnitude of the offset estimate.
+    """
+    names = list(predictors)
+    mu = {n: float(np.mean(predictors[n])) for n in names}
+    sd = {n: float(np.std(predictors[n])) + 1e-9 for n in names}
+    A = np.column_stack([(predictors[n] - mu[n]) / sd[n] for n in names])
+    beta = np.linalg.lstsq(np.c_[A, np.ones(len(A))], err, rcond=None)[0]
+    r = float(np.corrcoef(np.c_[A, np.ones(len(A))] @ beta, err)[0, 1])
+
+    def apply(pr: dict, floor: float = 0.5, cap: float = 2.0) -> np.ndarray:
+        B = np.column_stack([(pr[n] - mu[n]) / sd[n] for n in names])
+        f = np.c_[B, np.ones(len(B))] @ beta
+        f = np.clip(f, 1e-6, None)
+        f = f / f.mean()
+        return np.clip(f, floor, cap)
+
+    return apply, {"names": names, "r_on_fit": r}
 
 
 def fit_residual_bands(pred: np.ndarray, truth: np.ndarray, mask: np.ndarray,

@@ -47,8 +47,8 @@ from evaluation.offset_correction import (ridge_fit_predict,    # noqa: E402
                                           subregion_means)
 from evaluation.spectral import radial_spectrum                 # noqa: E402
 from evaluation.station_panel import CACHE, MIN_HOURS, load_panel  # noqa: E402
-from evaluation.stochastic import (crps, fit_error_model,       # noqa: E402
-                                   make_full_ensemble, ranks)
+from evaluation.stochastic import (crps, fit_day_scale,          # noqa: E402
+                                   fit_error_model, make_full_ensemble, ranks)
 
 ARMS = ["aorc_s1337", "aorc_s7", "aorc_s42", "aorc_s2024", "aorc_s31337"]
 DRAWS = 5          # noise realisations per seed -> 5 x 5 = 25 members
@@ -107,7 +107,7 @@ def main():
     # fitted on its own residual. Seed spread is REAL model uncertainty and
     # was previously represented as exactly zero: every member of the old
     # ensemble came from aorc_s1337.
-    dets, raws = [], []
+    dets, raws, ests = [], [], []
     for arm in ARMS:
         if not (REPO / "checkpoints" / arm / "last.pt").exists():
             print(f"  {arm}: no checkpoint, skipping")
@@ -115,6 +115,7 @@ def main():
         anom = st.truth() - predict_all(st, arm, "last")
         X = subregion_means(anom, st.m_train, *st.shape, k=6, dx_km=dx)
         est = ridge_fit_predict(X, anom[:, hold].mean(1), tr)
+        ests.append(est)
         raws.append(st.to_absolute(predict_all(st, arm, "last")))
         dets.append(raws[-1] + est[:, None, None])
     print(f"{len(dets)} seeds with offset correction fitted per seed\n")
@@ -149,7 +150,29 @@ def main():
           + " ".join(f"{x:.4f}" for x in model["band_sds"])
           + f"  coarse {model['coarse_sd']:.4f}\n")
 
-    ens = np.concatenate([make_full_ensemble(d, model, dx, DRAWS, seed=1337 + 17 * i)
+    # Flow-dependent spread, fitted on validation days from predictors that
+    # need no truth. The day's error varies with cv ~0.33, so a constant
+    # spread is wrong on most days even when its average is right.
+    coarse_abs = st.coarse(absolute=True)
+    est_mean = np.mean(ests, axis=0)
+
+    def daily_predictors(idx):
+        c = coarse_abs[idx]
+        prev = coarse_abs[np.maximum(idx - 1, 0)]
+        return {"abs_offset": np.abs(est_mean[idx]),
+                "coarse_sd": c[:, land].std(1),
+                "d_dt": np.abs((c - prev)[:, land].mean(1)),
+                "grad": np.abs(np.gradient(c, axis=1))[:, land].mean(1),
+                "anom": np.abs(c[:, land].mean(1) - coarse_abs[:, land].mean())}
+
+    err_va = np.sqrt(((np.mean(Dva, 0) - Tva)[:, hold] ** 2).mean(1))
+    apply_scale, info = fit_day_scale(daily_predictors(va), err_va)
+    dsc = apply_scale(daily_predictors(te))
+    print(f"flow-dependent spread: r={info['r_on_fit']:.3f} on validation, "
+          f"test day scale {dsc.min():.2f}-{dsc.max():.2f}\n")
+
+    ens = np.concatenate([make_full_ensemble(d, model, dx, DRAWS,
+                                             seed=1337 + 17 * i, day_scale=dsc)
                           for i, d in enumerate(Dte)])
     MEMBERS = ens.shape[0]
     emean = ens.mean(0)
@@ -296,6 +319,7 @@ def main():
          "crps": float(np.mean(ce)), "deterministic_mae": float(np.mean(cd)),
          "rank_ends_over_middle": float(ratio),
          "rank_ends_over_middle_field_only": float(ratio_raw),
+         "flow_dependent_r": info["r_on_fit"],
          "sigma_rep_global": sigma_rep_global,
          "sigma_rep_per_station": srep}, indent=1))
     import xarray as xr

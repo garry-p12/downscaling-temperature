@@ -1,0 +1,43 @@
+# South-Central store with daily MINIMUM temperature as the target.
+#
+# WHY TMIN, AND WHY IT IS A DIFFERENT PROBLEM RATHER THAN A RELABELLING.
+#
+# Every covariate result in this project was measured against the daily MEAN:
+# elev_std, tpi, slope_mean, northness/eastness, and the nine weather-modulated
+# interactions all came out null. They were tested on the one variable that
+# averages terrain effects away.
+#
+# Measured from hourly AORC over the held-out box:
+#
+#   sub-10 km detail   Tmin 0.2452    Tmax 0.2137    Tmean 0.1446  degC
+#   peak hour (Jan)    06 local, pre-dawn - nocturnal cold-air drainage
+#   peak hour (Jul)    16 local, afternoon - surface heating
+#
+# Tmin carries 1.7x the fine-scale structure of Tmean, and its mechanism is
+# cold air pooling into valleys: terrain-locked, which is precisely the half of
+# fine-scale structure the model already reproduces well (amplitude 0.914,
+# correlation 0.906). The covariates should have their best chance here.
+#
+# The coarse predictor changes with the target. POWER T2M_MIN, not T2M: asking
+# a model to predict a daily minimum from a daily mean would confound the
+# question with a definitional offset.
+#
+# Usage:
+#   python -m data.download_aorc --start 2019-01-01 --end 2023-12-31 --stat min
+#   python -m data.download_power --years 2019 2020 2021 2022 2023 \
+#       --parameters T2M_MIN
+#   DOWNSCALE_CONFIG_data=configs/data_sc_tmin.yaml python -m data.build_dataset
+extends: data_sc_super
+
+truth_source: "aorc"
+
+sources:
+  aorc:
+    daily_stat: "min"
+  power:
+    parameter: "T2M_MIN"
+
+dataset:
+  out_zarr: "data_store_sc/tmin/dataset.zarr"
+  chunks:
+    time: 1
