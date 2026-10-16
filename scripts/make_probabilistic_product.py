@@ -50,8 +50,8 @@ from evaluation.station_panel import CACHE, MIN_HOURS, load_panel  # noqa: E402
 from evaluation.stochastic import (crps, fit_error_model,       # noqa: E402
                                    make_full_ensemble, ranks)
 
-ARM = "aorc_s1337"
-MEMBERS = 25
+ARMS = ["aorc_s1337", "aorc_s7", "aorc_s42", "aorc_s2024", "aorc_s31337"]
+DRAWS = 5          # noise realisations per seed -> 5 x 5 = 25 members
 OUT = REPO / "outputs" / "product"
 
 
@@ -95,16 +95,6 @@ def main():
     m = hold & fine & land
 
     truth = st.to_absolute(st.truth())
-    raw = st.to_absolute(predict_all(st, ARM, "last"))
-
-    # ---- layer 2: the offset correction --------------------------------- #
-    # Fitted on the TRAINING region's block means, on training days only, so
-    # every test-day estimate is out of sample in both space and time.
-    resid_anom = st.truth() - predict_all(st, ARM, "last")
-    X = subregion_means(resid_anom, st.m_train, *st.shape, k=6, dx_km=dx)
-    target = resid_anom[:, hold].mean(1)
-    est = ridge_fit_predict(X, target, tr)
-    det = raw + est[:, None, None]
 
     def fill(F, idx):
         g = F[idx].copy()
@@ -112,43 +102,58 @@ def main():
                         np.nanmean(np.where(land, g, np.nan),
                                    axis=(1, 2))[:, None, None])
 
-    Dtr, Ttr = fill(det, tr), fill(truth, tr)
-    Dte, Tte = fill(det, te), fill(truth, te)
+    # ---- layers 1-2, once per seed --------------------------------------- #
+    # Five independently trained models, each with its own offset correction
+    # fitted on its own residual. Seed spread is REAL model uncertainty and
+    # was previously represented as exactly zero: every member of the old
+    # ensemble came from aorc_s1337.
+    dets, raws = [], []
+    for arm in ARMS:
+        if not (REPO / "checkpoints" / arm / "last.pt").exists():
+            print(f"  {arm}: no checkpoint, skipping")
+            continue
+        anom = st.truth() - predict_all(st, arm, "last")
+        X = subregion_means(anom, st.m_train, *st.shape, k=6, dx_km=dx)
+        est = ridge_fit_predict(X, anom[:, hold].mean(1), tr)
+        raws.append(st.to_absolute(predict_all(st, arm, "last")))
+        dets.append(raws[-1] + est[:, None, None])
+    print(f"{len(dets)} seeds with offset correction fitted per seed\n")
 
-    # ---- layer 3: the error model and the ensemble ----------------------- #
-    model = fit_error_model(Dtr, Ttr, hold, dx)
-
-    # Spread calibration on the VALIDATION split (2022), which is neither the
-    # days the error model was fitted on nor the days it is scored on.
-    #
-    # Fitting the error model on training days understates it: the ridge that
-    # produces the offset correction was itself fitted there, so its residual
-    # is in-sample and too small. Left uncorrected the ensemble came out
-    # several times under-dispersed for a reason that has nothing to do with
-    # the spatial structure being modelled. One scalar, estimated out of
-    # sample in time, fixes the level without touching the shape.
+    # ---- layer 3: the error model, with seed spread already counted ------ #
     va = np.where(st.split == "val")[0]
-    Dva, Tva = fill(det, va), fill(truth, va)
-    resid_va_sd = float(np.nanstd((Tva - Dva)[:, hold]))
-    model_sd = float(np.sqrt(model["offset_sd"] ** 2
-                             + sum(x ** 2 for x in model["band_sds"])
-                             + model["coarse_sd"] ** 2))
-    infl = resid_va_sd / model_sd if model_sd > 0 else 1.0
-    model = {**model,
-             "offset_sd": model["offset_sd"] * infl,
-             "band_sds": [x * infl for x in model["band_sds"]],
-             "coarse_sd": model["coarse_sd"] * infl,
-             "inflation": infl}
-    print(f"spread calibration on {len(va)} validation days: "
-          f"residual sd {resid_va_sd:.4f} vs model {model_sd:.4f} "
-          f"-> inflate x{infl:.3f}\n")
-    print(f"error model, fitted on {len(tr)} train days over held-out cells:")
-    print(f"  uniform daily offset sd {model['offset_sd']:.4f} degC")
-    print(f"  band sds   " + "  ".join(f"{s:.4f}" for s in model["band_sds"]))
-    print(f"  coarse sd  {model['coarse_sd']:.4f}\n")
+    Dtr = [fill(d, tr) for d in dets]
+    Dva = [fill(d, va) for d in dets]
+    Dte = [fill(d, te) for d in dets]
+    Ttr, Tva, Tte = fill(truth, tr), fill(truth, va), fill(truth, te)
+    det_mean_te = np.mean(Dte, axis=0)
 
-    ens = make_full_ensemble(Dte, model, dx, MEMBERS, seed=1337)
+    model = fit_error_model(Dtr[0], Ttr, hold, dx)
+
+    # Calibrate the NOISE to whatever the seeds do not already cover:
+    #   total ensemble variance = seed variance + noise variance
+    # measured against the validation split, which is out of sample in time
+    # for both the models and the offset ridge. Without this the seed spread
+    # would be double counted and the ensemble over-dispersed.
+    resid_va = np.var(np.stack([(Tva - d)[:, hold] for d in Dva]).mean(0))
+    seed_va = float(np.mean(np.var(np.stack([d[:, hold] for d in Dva]), axis=0)))
+    model_var = (model["offset_sd"] ** 2 + sum(x ** 2 for x in model["band_sds"])
+                 + model["coarse_sd"] ** 2)
+    want = max(float(resid_va) - seed_va, 0.0)
+    infl = float(np.sqrt(want / model_var)) if model_var > 0 else 1.0
+    model = {**model, "offset_sd": model["offset_sd"] * infl,
+             "band_sds": [x * infl for x in model["band_sds"]],
+             "coarse_sd": model["coarse_sd"] * infl, "inflation": infl}
+    print(f"validation residual var {resid_va:.4f}, seed var {seed_va:.4f}")
+    print(f"  -> noise carries {want:.4f}, inflate x{infl:.3f}")
+    print(f"error model: offset {model['offset_sd']:.4f}  bands "
+          + " ".join(f"{x:.4f}" for x in model["band_sds"])
+          + f"  coarse {model['coarse_sd']:.4f}\n")
+
+    ens = np.concatenate([make_full_ensemble(d, model, dx, DRAWS, seed=1337 + 17 * i)
+                          for i, d in enumerate(Dte)])
+    MEMBERS = ens.shape[0]
     emean = ens.mean(0)
+    print(f"ensemble {ens.shape}: {len(Dte)} seeds x {DRAWS} draws\n")
 
     # ---- gridded scorecard ----------------------------------------------- #
     crop = lambda f: f[:, i0:i1, j0:j1] - f[:, i0:i1, j0:j1].mean((1, 2))[:, None, None]
@@ -164,8 +169,9 @@ def main():
             sd=float(highpass(F, sigma).std(0)[m].mean() / hpT),
             rmse=float(np.sqrt(np.nanmean((F - Tte)[:, m] ** 2))))
 
-    rows = [("raw model", grid_scores(fill(raw, te))),
-            ("+ offset correction", grid_scores(Dte)),
+    rows = [("raw model (seed 0)", grid_scores(fill(raws[0], te))),
+            ("+ offset correction", grid_scores(Dte[0])),
+            ("5-seed det. mean", grid_scores(det_mean_te)),
             ("ensemble member", grid_scores(ens[0])),
             ("ensemble MEAN", grid_scores(emean))]
     print(f"{'field':<24}{'amp<60':>9}{'coh<60':>9}{'sd ratio':>10}{'RMSE':>9}")
@@ -195,7 +201,7 @@ def main():
             ig = times.get_indexer(common)
             SF["stations"][bn].append(
                 np.nanvar(o1.reindex(common).values - o2.reindex(common).values))
-            for nm, F in (("AORC", Tte), ("deterministic", Dte), ("member", ens[0])):
+            for nm, F in (("AORC", Tte), ("deterministic", Dte[0]), ("member", ens[0])):
                 SF[nm][bn].append(np.nanvar(F[ig, s1["row"], s1["col"]]
                                             - F[ig, s2["row"], s2["col"]]))
     print(f"\nday-varying structure function, degC^2")
@@ -218,9 +224,38 @@ def main():
     # why its members overshot AORC's structure function while still scoring
     # as under-dispersed.
     b0 = sf_out["0-30km"]
-    sigma_rep = float(np.sqrt(max(b0["stations"] - b0["AORC"], 0.0) / 2.0))
-    print(f"\nrepresentativeness error from the 0-30 km bin: "
-          f"sigma_rep = {sigma_rep:.4f} degC")
+    sigma_rep_global = float(np.sqrt(max(b0["stations"] - b0["AORC"], 0.0) / 2.0))
+
+    # PER STATION, and estimated on 2019-2022 rather than on the year being
+    # scored. A single global sigma_rep cannot calibrate 44 sites whose siting
+    # differs, and a pooled rank histogram goes U-shaped in exactly that case
+    # even when the mean spread is right - which is what the last version was
+    # showing. Each station's own point-vs-cell discrepancy is measured
+    # against AORC over the training years, so it is out of sample in time and
+    # never touches 2023.
+    aorc_all = st.to_absolute(st.truth())
+    srep = {}
+    for sp in panel:
+        o = station_obs(sp["usaf"], sp["wban"], 2019)
+        parts = [station_obs(sp["usaf"], sp["wban"], y) for y in (2019, 2020, 2021, 2022)]
+        parts = [x for x in parts if x is not None and len(x)]
+        if not parts:
+            srep[sp["key"]] = sigma_rep_global
+            continue
+        ob = pd.concat(parts).sort_index()
+        ob = ob[~ob.index.duplicated()]
+        common = st.times.intersection(ob.index)
+        if len(common) < 200:
+            srep[sp["key"]] = sigma_rep_global
+            continue
+        ig = st.times.get_indexer(common)
+        d = aorc_all[ig, sp["row"], sp["col"]] - ob.reindex(common).values
+        srep[sp["key"]] = float(np.nanstd(d))
+    vals = np.array(list(srep.values()))
+    print(f"\nrepresentativeness error, degC")
+    print(f"  global, from the 0-30 km structure function: {sigma_rep_global:.4f}")
+    print(f"  per station from 2019-2022 vs AORC: mean {vals.mean():.4f}, "
+          f"range {vals.min():.4f}-{vals.max():.4f}")
 
     rng_v = np.random.default_rng(7)
     rr, ce, cd, rr_raw = [], [], [], []
@@ -232,9 +267,9 @@ def main():
         ig = times.get_indexer(common)
         ov = o.reindex(common).values
         e = ens[:, ig, s["row"], s["col"]]
-        ev = e + rng_v.standard_normal(e.shape).astype("float32") * sigma_rep
+        ev = e + rng_v.standard_normal(e.shape).astype("float32") * srep[s["key"]]
         ce.append(crps(ev, ov))
-        cd.append(float(np.mean(np.abs(Dte[ig, s["row"], s["col"]] - ov))))
+        cd.append(float(np.mean(np.abs(det_mean_te[ig, s["row"], s["col"]] - ov))))
         rr.append(ranks(ev, ov))
         rr_raw.append(ranks(e, ov))
 
@@ -256,13 +291,45 @@ def main():
 
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "scorecard.json").write_text(json.dumps(
-        {"arm": ARM, "members": MEMBERS, "error_model": model,
+        {"arms": ARMS, "members": int(MEMBERS), "error_model": model,
          "grid": {n: s for n, s in rows}, "structure_function": sf_out,
          "crps": float(np.mean(ce)), "deterministic_mae": float(np.mean(cd)),
          "rank_ends_over_middle": float(ratio),
          "rank_ends_over_middle_field_only": float(ratio_raw),
-         "sigma_rep": sigma_rep}, indent=1))
+         "sigma_rep_global": sigma_rep_global,
+         "sigma_rep_per_station": srep}, indent=1))
+    import xarray as xr
+    ds_out = xr.Dataset(
+        {"tmp": (("member", "time", "y", "x"), ens.astype("float32"))},
+        coords={"member": np.arange(MEMBERS), "time": st.times[te],
+                "y": st.ds["y"].values, "x": st.ds["x"].values},
+        attrs={
+            "title": "Probabilistic 10 km daily mean temperature, South-Central US",
+            "summary": ("DeepSD on AORC, plus a per-day offset correction, plus "
+                        "an ensemble perturbation carrying model spread (5 seeds) "
+                        "and representation error (offset, scale bands, coarse)."),
+            "units": "degC",
+            "how_to_use": ("The ENSEMBLE MEAN is the accuracy product. INDIVIDUAL "
+                           "MEMBERS are the texture product - each is a plausible "
+                           "field with realistic spatial structure, and no member "
+                           "is a better point forecast than the mean. The SPREAD "
+                           "is the uncertainty product."),
+            "spread_excludes": ("Representativeness error. A thermometer is a "
+                                "point and a cell is a 100 km^2 average; comparing "
+                                "this product to a station requires adding "
+                                f"sigma_rep ~ {sigma_rep_global:.3f} degC in "
+                                "quadrature. It is deliberately not in the field."),
+            "known_limitation": ("Day-varying fine structure correlates with truth "
+                                 "at r ~ 0.30. Members have the right amount of "
+                                 "texture, not the right placement of it."),
+            "seeds": ", ".join(ARMS), "draws_per_seed": DRAWS,
+        })
+    ds_out["tmp"].attrs["long_name"] = "2 m air temperature, daily mean"
+    enc = {"tmp": {"chunks": (1, 32, ds_out.sizes["y"], ds_out.sizes["x"])}}
+    ds_out.to_zarr(OUT / "ensemble.zarr", mode="w", consolidated=True, encoding=enc)
     print(f"\nwrote {OUT / 'scorecard.json'}")
+    print(f"wrote {OUT / 'ensemble.zarr'}  {ens.shape}  "
+          f"{ens.nbytes / 1e6:.0f} MB in memory")
 
 
 if __name__ == "__main__":
