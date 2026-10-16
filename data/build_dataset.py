@@ -18,12 +18,30 @@ Synthetic smoke build (no downloads; exercises model+train end-to-end):
 from __future__ import annotations
 
 import argparse
+import os
 import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import xarray as xr
+
+# TACC login nodes cap how many threads a user may start. zarr v3 opens an
+# unbounded I/O pool and xarray hands reads to dask, whose default scheduler
+# opens another; together they trip the cap and the build dies with
+# "RuntimeError: can't start new thread" after the download and coarse-field
+# steps have already succeeded.
+#
+# evaluation/fields.py, data/check_store.py, data/make_context_store.py and
+# data/make_interaction_store.py all carry this guard. build_dataset - the one
+# module that reads every source in the project - did not, so exporting
+# DOWNSCALE_MAX_WORKERS appeared to work and silently did nothing here.
+if os.environ.get("DOWNSCALE_MAX_WORKERS"):
+    import dask
+    import zarr
+    zarr.config.set({"threading.max_workers":
+                     int(os.environ["DOWNSCALE_MAX_WORKERS"])})
+    dask.config.set(scheduler="synchronous")
 
 from common import Normalizer, build_target_grid, load_config
 from common.grid import TargetGrid
@@ -51,8 +69,17 @@ def assign_splits(times: pd.DatetimeIndex, time_cfg: dict) -> np.ndarray:
 # the weather is the only channel class that could reach the 46.4% space-time
 # remainder, or inform the daily bias INSIDE the held-out region rather than
 # interpolating it from outside (5.7).
+# T2M_MIN and T2M_MAX deliberately alias to the SAME channel name as T2M.
+# The channel is "the coarse temperature predictor matching this target", so a
+# Tmin store feeds the model a coarse minimum under the name coarse_tmp and
+# every downstream script, model config and figure works unchanged. Only one
+# of the three is ever present in a given store, because the target fixes
+# which one is the right predictor - pairing a daily minimum target with a
+# daily mean predictor would confound the question with a definitional offset.
 POWER_CHANNELS = {
     "T2M": "coarse_tmp",                 # degC, the existing predictor
+    "T2M_MIN": "coarse_tmp",             # for a daily-minimum target
+    "T2M_MAX": "coarse_tmp",             # for a daily-maximum target
     "WS2M": "coarse_wind",               # m/s at 2 m
     "RH2M": "coarse_rh",                 # %
     "T2MDEW": "coarse_dewpt",            # degC dewpoint

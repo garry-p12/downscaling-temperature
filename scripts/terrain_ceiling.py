@@ -25,7 +25,10 @@ from evaluation.fields import Store, highpass
 
 TERRAIN = ["elev_std", "tpi", "slope_mean", "northness", "eastness",
            "dem", "coastal_dist", "urban_frac"]
-st = Store("data_store_sc/aorc/dataset.zarr", cfg_name="configs/data_sc_aorc.yaml")
+ZARR = os.environ.get("TC_ZARR", "data_store_sc/aorc/dataset.zarr")
+CFG = os.environ.get("TC_CFG", "configs/data_sc_aorc.yaml")
+print(f"store: {ZARR}")
+st = Store(ZARR, cfg_name=CFG)
 te, land = st.i_test, st.land
 sigma = st.sigma_cells(60.0)
 rim = max(2, int(np.ceil(3 * sigma)))
