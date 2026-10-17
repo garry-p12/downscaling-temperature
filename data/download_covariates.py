@@ -15,11 +15,18 @@ working no-credential defaults, verified live:
 Both accept a local GeoTIFF override, and the DEM can still come from
 ``py3dep`` (USGS 3DEP) if you have it installed and want 30 m CONUS data.
 
-Coastal distance is derived analytically in regrid.py from the target grid and
-a coastline mask, so it is not downloaded here.
+  * Coastline — Natural Earth 10m physical coastline, a single global
+                shapefile shared by every domain. coastal_dist is DERIVED
+                analytically in regrid.py, but it is derived FROM this vector,
+                and nothing else in the repo fetched it. A fresh environment
+                therefore produced coastal_dist = 0 everywhere, which
+                check_no_dead_channels rejects - but only at the very end of
+                the build, after every raster and all 1,826 days of truth had
+                been regridded. That cost a compute allocation to discover
+                twice; it is fetched here now.
 
 Usage:
-    python -m data.download_covariates                        # auto-fetch both
+    python -m data.download_covariates                        # auto-fetch all
     python -m data.download_covariates --dem-source py3dep    # USGS 3DEP 30 m
     python -m data.download_covariates --dem my_dem.tif --landcover my_nlcd.tif
 """
@@ -47,6 +54,16 @@ WMS_MAX_PX = 2048          # GeoServer's default per-request pixel cap
 # grid's corners sit well outside the lat/lon bbox. Fetching exactly the bbox
 # leaves ~18% of the target cells as NaN, which then poisons the input tensor.
 COV_PAD = 0.75             # degrees
+
+# Natural Earth's CDN. The 10m ("1:10,000,000") physical coastline is ~7 MB
+# zipped and global, so it is fetched once and shared: the config points at
+# data_store/raw/coastline rather than at a per-domain store_root.
+COASTLINE_URL = ("https://naciscdn.org/naturalearth/10m/physical/"
+                 "ne_10m_coastline.zip")
+# A shapefile is not one file. Reading the .shp without its .shx and .dbf
+# fails, and without the .prj the CRS is unknown and every distance is wrong,
+# so all four must land together.
+SHAPEFILE_PARTS = (".shp", ".shx", ".dbf", ".prj")
 
 # Official NLCD legend: class code -> canonical RGB. The WMS renders these
 # colors (within a couple of counts of rounding), so nearest-color matching
@@ -306,12 +323,65 @@ def fetch_landcover(domain: dict, out_dir: Path, local: str | None) -> Path:
 
 
 # --------------------------------------------------------------------------- #
-def main(dem: str | None, landcover: str | None, dem_source: str) -> None:
+def fetch_coastline(path: str | Path, local: str | None = None) -> Path:
+    """Natural Earth 10m coastline -> `path` (the .shp the config names).
+
+    Idempotent: returns immediately if every shapefile part is already there,
+    so this is safe to call before each build.
+    """
+    import io
+    import urllib.request
+    import zipfile
+
+    out = Path(path)
+    stem, out_dir = out.stem, out.parent
+    if all((out_dir / f"{stem}{ext}").exists() for ext in SHAPEFILE_PARTS):
+        print(f"[coastline] already present: {out}")
+        return out
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    if local:
+        for ext in SHAPEFILE_PARTS:
+            src = Path(local).with_suffix(ext)
+            if not src.exists():
+                raise FileNotFoundError(f"{src} (a shapefile needs {ext})")
+            shutil.copy2(src, out_dir / f"{stem}{ext}")
+        print(f"[coastline] copied from {local}")
+        return out
+
+    print(f"[coastline] downloading {COASTLINE_URL}")
+    with urllib.request.urlopen(COASTLINE_URL, timeout=120) as r:
+        blob = r.read()
+    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+        names = {Path(n).suffix: n for n in z.namelist()
+                 if Path(n).stem == stem}
+        missing = [e for e in SHAPEFILE_PARTS if e not in names]
+        if missing:
+            raise RuntimeError(
+                f"{COASTLINE_URL} has no {missing} for '{stem}'; "
+                f"archive holds {sorted(z.namelist())}")
+        for ext in SHAPEFILE_PARTS:
+            # Written part-by-part under the config's stem rather than
+            # extractall()'d, so a renamed or nested archive cannot leave the
+            # config pointing at a path that does not exist.
+            (out_dir / f"{stem}{ext}").write_bytes(z.read(names[ext]))
+    print(f"[coastline] wrote {out}")
+    return out
+
+
+def main(dem: str | None, landcover: str | None, dem_source: str,
+         coastline: str | None = None) -> None:
     cfg = load_config("data")
     fetch_dem(cfg["domain"], Path(cfg["sources"]["dem"]["out_dir"]), dem,
               dem_source)
     fetch_landcover(cfg["domain"],
                     Path(cfg["sources"]["landcover"]["out_dir"]), landcover)
+    coast = (cfg["sources"].get("coastline") or {}).get("path")
+    if coast:
+        fetch_coastline(coast, coastline)
+    else:
+        print("[coastline] no sources.coastline.path in config; skipping "
+              "(coastal_dist will be a dead channel)")
 
 
 if __name__ == "__main__":
@@ -322,5 +392,7 @@ if __name__ == "__main__":
     ap.add_argument("--dem-source", default="copernicus",
                     choices=["copernicus", "py3dep"],
                     help="auto-fetch backend when --dem is not given")
+    ap.add_argument("--coastline", default=None,
+                    help="local ne_10m_coastline.shp (skips fetch)")
     args = ap.parse_args()
-    main(args.dem, args.landcover, args.dem_source)
+    main(args.dem, args.landcover, args.dem_source, args.coastline)
