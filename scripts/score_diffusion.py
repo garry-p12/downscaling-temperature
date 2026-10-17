@@ -16,9 +16,17 @@ measured on the object that carries it:
 
 Usage:
     python scripts/score_diffusion.py
+    python scripts/score_diffusion.py --ens outputs/diffusion/ensemble_test_leaky.npy
+
+The --ens form exists to price the holdout leak. The first run took its loss
+over whole patches, so it trained on the 1295 cells it was scored on; that
+ensemble is kept as ensemble_test_leaky.npy rather than deleted, because the
+difference between the two is the only honest measurement of what the leak was
+worth - and texture metrics are exactly where a leak flatters a model most.
 """
 from __future__ import annotations
 
+import argparse
 import gzip
 import json
 import os
@@ -66,8 +74,10 @@ def hav(a, b, c, d):
     return 2 * R * np.arcsin(np.sqrt(h))
 
 
-def main():
-    ens = np.load(ENS)
+def main(ens_path=None, out_path=None):
+    ens_path = Path(ens_path) if ens_path else ENS
+    print(f"scoring {ens_path.name}")
+    ens = np.load(ens_path)
     st = Store("data_store_sc/aorc/dataset.zarr", cfg_name="configs/data_sc_aorc.yaml")
     # train_diffusion writes members in ANOMALY space (it models the residual
     # about a deterministic anomaly field). Truth here is absolute, so the
@@ -184,7 +194,9 @@ def main():
     for n, a, b in cmp:
         print(f"{n:<34}{a:>12.4f}{b:>16.4f}")
 
-    out = REPO / "outputs" / "diffusion" / "scorecard.json"
+    out = (Path(out_path) if out_path
+           else ens_path.with_name(
+               ens_path.stem.replace("ensemble_test", "scorecard") + ".json"))
     out.write_text(json.dumps(
         {"grid": {n: s for n, s in rows}, "structure_function": sf_out,
          "crps": float(np.mean(ce)), "mean_mae": float(np.mean(cd)),
@@ -195,4 +207,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ens", default=None,
+                    help="ensemble .npy to score (default: the masked-loss run)")
+    ap.add_argument("--out", default=None,
+                    help="scorecard path (default: derived from --ens)")
+    a = ap.parse_args()
+    main(a.ens, a.out)
