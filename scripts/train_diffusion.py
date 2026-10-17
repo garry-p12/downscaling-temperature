@@ -70,18 +70,28 @@ def build(device):
                      else st.nz.transform(f"in::{nm}", v))
     np.nan_to_num(inp, copy=False)
     cond = np.concatenate([inp, det[:, None]], axis=1).astype("float32")
-    return st, cond, resid.astype("float32"), det
+    # The loss mask: land, minus the spatial holdout. resid is FINITE off land
+    # (99th percentile of |resid| there is 10.4 degC against a land sd of 0.93),
+    # so nothing crashes if this is skipped - the model just fits the garbage.
+    # And this project enforces the Austin holdout by masking the loss, not by
+    # rejecting patches, so an unmasked loss trains on the evaluation cells.
+    return st, cond, resid.astype("float32"), det, st.m_train.astype("float32")
 
 
 def main(a):
     device = torch.device(a.device if torch.cuda.is_available() or a.device == "cpu"
                           else "cpu")
-    st, cond, resid, det = build(device)
+    st, cond, resid, det, lmask = build(device)
     tr, va, te = st.i_train, np.where(st.split == "val")[0], st.i_test
     land = torch.from_numpy(st.land.astype("float32")).to(device)
 
-    sigma_data = float(resid[tr][:, st.m_hold].std())
-    print(f"residual sd on train, held-out cells: {sigma_data:.4f} degC")
+    # Measured on exactly the cells the loss sees. Taking it from the holdout
+    # instead gives 0.6674 while the loss sees 0.9747, which mis-scales every
+    # preconditioning coefficient.
+    sigma_data = float(resid[tr][:, st.m_train].std())
+    print(f"residual sd on train, loss cells: {sigma_data:.4f} degC "
+          f"(holdout cells would give "
+          f"{float(resid[tr][:, st.m_hold].std()):.4f})")
     net = EDM(ResidualDenoiser(cond_channels=cond.shape[1], width=a.width),
               sigma_data=sigma_data).to(device)
     print(f"parameters: {sum(p.numel() for p in net.parameters())/1e6:.3f} M")
@@ -107,9 +117,12 @@ def main(a):
                               for k in range(a.batch)])
                 y = np.stack([resid[d[k], i[k]:i[k]+P, j[k]:j[k]+P]
                               for k in range(a.batch)])[:, None]
+                mk = np.stack([lmask[i[k]:i[k]+P, j[k]:j[k]+P]
+                               for k in range(a.batch)])[:, None]
                 c = torch.from_numpy(c).to(device)
                 y = torch.from_numpy(y).to(device)
-                loss = net.loss(y, c)
+                mk = torch.from_numpy(mk).to(device)
+                loss = net.loss(y, c, mk)
                 opt.zero_grad(set_to_none=True); loss.backward()
                 torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
                 opt.step(); tot += float(loss.detach())

@@ -134,8 +134,14 @@ class EDM(nn.Module):
         c_noise = sigma.clamp(min=1e-8)
         return c_skip * x + c_out * self.net(c_in * x, cond, c_noise)
 
-    def loss(self, target, cond):
-        """Denoising score matching with EDM's noise schedule and weighting."""
+    def loss(self, target, cond, mask=None):
+        """Denoising score matching with EDM's noise schedule and weighting.
+
+        mask is required in practice, not optional in spirit: on a limited-area
+        grid the target is only defined on land, and only outside the spatial
+        holdout. An unmasked mean fits the model to off-land values an order of
+        magnitude larger than the signal AND to the very cells it is scored on.
+        """
         n = target.shape[0]
         rnd = torch.randn(n, device=target.device) * self.p_std + self.p_mean
         sigma = rnd.exp()
@@ -143,7 +149,10 @@ class EDM(nn.Module):
         noise = torch.randn_like(target) * s
         pred = self.denoise(target + noise, cond, sigma)
         w = (sigma ** 2 + self.sigma_data ** 2) / (sigma * self.sigma_data) ** 2
-        return (w.view(-1, 1, 1, 1) * (pred - target) ** 2).mean()
+        se = w.view(-1, 1, 1, 1) * (pred - target) ** 2
+        if mask is None:
+            return se.mean()
+        return (se * mask).sum() / mask.sum().clamp(min=1.0)
 
     @torch.no_grad()
     def sample(self, cond, steps: int = 24, rho: float = 7.0,

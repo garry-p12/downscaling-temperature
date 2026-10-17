@@ -1,0 +1,42 @@
+#!/bin/bash
+#SBATCH -J mrbuild
+#SBATCH -o logs/mrbuild_%j.out
+#SBATCH -e logs/mrbuild_%j.err
+#SBATCH -p gh
+#SBATCH -N 1
+#SBATCH -n 1
+#SBATCH -t 00:25:00
+#SBATCH -A ATM23014
+#
+# Build the 25 km and 5 km stores only. Split out of vista_multires.sh, which
+# asked for 2 h and sat PENDING: backfill takes jobs that fit the gap ahead of
+# a reservation, and a 2 h request is hard to place in a 300-deep queue.
+#
+# Training is a separate job because the two grids have very different costs -
+# a 25 km seed is quick on a 38x40 grid, a 5 km seed is ~4x the 10 km cost
+# (~42 min) because per-sample work scales with cell count. Bundling them
+# forced one long walltime on both.
+#
+# Compute node, not login: build_dataset stacks the whole (T, C, y, x) array,
+# 5.7 GB at 5 km, and the login node killed it with MemoryError.
+set -uo pipefail
+cd "${WORK}/downscaling"
+mkdir -p logs
+echo "=== node $(hostname)  $(date)"
+export PYTHON="${WORK}/miniforge3/envs/dsc/bin/python"
+export DOWNSCALE_MAX_WORKERS=8
+
+for spec in "25km:configs/data_sc_25km.yaml:data_store_sc/km25/dataset.zarr" \
+            "5km:configs/data_sc_5km.yaml:data_store_sc/km5/dataset.zarr"; do
+    tag="${spec%%:*}"; rest="${spec#*:}"; cfg="${rest%%:*}"; store="${rest#*:}"
+    echo "=============== $tag  $(date +%H:%M:%S)"
+    if $PYTHON -m data.check_store "$store" --channels 21 --days 1826 >/dev/null 2>&1; then
+        echo "    already valid, skipping"
+        continue
+    fi
+    DOWNSCALE_CONFIG_data="$cfg" $PYTHON -u -m data.build_dataset \
+        || { echo "!!! $tag build failed"; continue; }
+    $PYTHON -m data.check_store "$store" --channels 21 --days 1826 \
+        || echo "!!! $tag did not validate"
+done
+echo "=== done $(date)"
