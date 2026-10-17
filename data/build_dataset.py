@@ -76,16 +76,20 @@ def assign_splits(times: pd.DatetimeIndex, time_cfg: dict) -> np.ndarray:
 # of the three is ever present in a given store, because the target fixes
 # which one is the right predictor - pairing a daily minimum target with a
 # daily mean predictor would confound the question with a definitional offset.
+# Names for POWER parameters used as AUXILIARY channels, i.e. selected through
+# the plural `parameters` form. A parameter selected through the singular
+# `parameter` form is the store's target predictor and is always named
+# coarse_tmp instead - see load_coarse.
+#
+# Both roles exist and they need different names, which is why this cannot be
+# one lookup. The interaction stores carry coarse_tmp AND coarse_swdown
+# together, so shortwave must have its own name there; a solar-target store
+# has shortwave as its only coarse field, and training/train.py:91 does
+# ds.in_names.index("coarse_tmp"), so there it must be coarse_tmp.
 POWER_CHANNELS = {
     "T2M": "coarse_tmp",                 # degC, the existing predictor
     "T2M_MIN": "coarse_tmp",             # for a daily-minimum target
     "T2M_MAX": "coarse_tmp",             # for a daily-maximum target
-    # Same aliasing for a non-temperature target: the channel is "the coarse
-    # predictor matching this target", so a solar store feeds the model
-    # downward shortwave under the name coarse_tmp and the model config,
-    # channel list and every downstream script stay fixed. Only one of these
-    # is ever present in a given store.
-    "ALLSKY_SFC_SW_DWN": "coarse_tmp",   # for a shortwave target
     "WS2M": "coarse_wind",               # m/s at 2 m
     "RH2M": "coarse_rh",                 # %
     "T2MDEW": "coarse_dewpt",            # degC dewpoint
@@ -103,17 +107,39 @@ def load_coarse(cfg, tgrid: TargetGrid) -> xr.Dataset:
     `sources.power.parameters` (a list) selects which to build. It defaults to
     the single `parameter` for backward compatibility, so an existing config
     builds exactly the store it built before.
+
+    THE TWO FORMS MEAN DIFFERENT THINGS, and the channel name follows from
+    which was used:
+
+      parameter   (singular)  the one coarse field matching this store's
+                              target. Named coarse_tmp whatever it physically
+                              is, because that is the name the model config,
+                              the inherited input_channels list and
+                              training/train.py all refer to. A solar store
+                              therefore feeds shortwave as coarse_tmp.
+      parameters  (plural)    auxiliary predictors alongside the target's own.
+                              Named from POWER_CHANNELS, because several are
+                              present at once and they must be distinguishable
+                              - the interaction stores hold coarse_tmp,
+                              coarse_wind, coarse_rh, coarse_dewpt and
+                              coarse_swdown together.
+
+    Getting this wrong is quiet. A solar store built with the shortwave field
+    named coarse_swdown raises `input channel 'coarse_tmp' not found in
+    sources` only at assemble(), after the whole build has run.
     """
     from data.download_power import open_power
     from data.regrid import field_to_target
 
     src = cfg["sources"]["power"]
-    params = src.get("parameters") or [src["parameter"]]
+    plural = src.get("parameters")
+    params = plural or [src["parameter"]]
     method = cfg["dataset"].get("coarse_interp", "bilinear")
 
     out = []
     for param in params:
-        name = POWER_CHANNELS.get(param, f"coarse_{param.lower()}")
+        name = ("coarse_tmp" if not plural
+                else POWER_CHANNELS.get(param, f"coarse_{param.lower()}"))
         ds = open_power(cfg, param)
         if param not in ds:
             raise KeyError(f"'{param}' not in POWER files (have {list(ds.data_vars)})")
