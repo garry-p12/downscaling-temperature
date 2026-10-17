@@ -39,21 +39,46 @@ from evaluation.offset_correction import (ridge_fit_predict,    # noqa: E402
                                           subregion_means)
 from models.diffusion import EDM, ResidualDenoiser              # noqa: E402
 
-ARM = "aorc_s1337"
+# The deterministic field diffusion conditions on and perturbs. One seed by
+# default, which is what the first runs used; --arms all switches to the same
+# five the probabilistic product perturbs.
+#
+# This is not cosmetic. The scored single-seed run lost ensemble-mean RMSE to
+# evaluation/stochastic.py by 0.017 degC, but the two were not perturbing the
+# same field: aorc_s1337 alone is 0.7143 and the 5-seed mean is 0.7047, and
+# each ensemble mean sits just above its own base (+0.0108 and +0.0031). Most
+# of that gap is the seed count, not the method, and the only honest way to
+# separate them is to give diffusion the same base and re-measure.
+ARMS_ONE = ["aorc_s1337"]
+ARMS_ALL = ["aorc_s1337", "aorc_s7", "aorc_s42", "aorc_s2024", "aorc_s31337"]
 CKPT = REPO / "checkpoints" / "diffusion_residual"
 OUT = REPO / "outputs" / "diffusion"
 
 
-def build(device):
+def build(device, arms=None):
     """Conditioning stack, residual target, and the masks, all in anomaly space."""
+    arms = arms or ARMS_ONE
     st = Store("data_store_sc/aorc/dataset.zarr", cfg_name="configs/data_sc_aorc.yaml")
     tr, hold = st.i_train, st.m_hold
 
-    det_anom = predict_all(st, ARM, "last")
-    anom = st.truth() - det_anom
-    X = subregion_means(anom, st.m_train, *st.shape, k=6, dx_km=st.dx_km)
-    est = ridge_fit_predict(X, anom[:, hold].mean(1), tr)
-    det = det_anom + est[:, None, None]          # the deterministic product
+    # One offset correction fitted PER SEED on that seed's own residual, then
+    # averaged - not one correction fitted on the averaged field. The product
+    # does it this way because seed spread is real model uncertainty, and
+    # collapsing the seeds first throws it away before it can be corrected.
+    dets = []
+    for arm in arms:
+        if not (REPO / "checkpoints" / arm / "last.pt").exists():
+            print(f"  {arm}: no checkpoint, skipping")
+            continue
+        det_anom = predict_all(st, arm, "last")
+        anom = st.truth() - det_anom
+        X = subregion_means(anom, st.m_train, *st.shape, k=6, dx_km=st.dx_km)
+        est = ridge_fit_predict(X, anom[:, hold].mean(1), tr)
+        dets.append(det_anom + est[:, None, None])
+    if not dets:
+        raise FileNotFoundError(f"no checkpoints among {arms}")
+    print(f"deterministic base: {len(dets)} seed(s)")
+    det = np.mean(dets, axis=0)                  # the deterministic product
     resid = st.truth() - det                     # what diffusion must model
 
     # Conditioning: the normalised input channels plus the deterministic
@@ -81,7 +106,8 @@ def build(device):
 def main(a):
     device = torch.device(a.device if torch.cuda.is_available() or a.device == "cpu"
                           else "cpu")
-    st, cond, resid, det, lmask = build(device)
+    arms = ARMS_ALL if a.arms == "all" else ARMS_ONE
+    st, cond, resid, det, lmask = build(device, arms)
     tr, va, te = st.i_train, np.where(st.split == "val")[0], st.i_test
     land = torch.from_numpy(st.land.astype("float32")).to(device)
 
@@ -97,7 +123,10 @@ def main(a):
     print(f"parameters: {sum(p.numel() for p in net.parameters())/1e6:.3f} M")
 
     CKPT.mkdir(parents=True, exist_ok=True)
-    ck = CKPT / "last.pt"
+    # A model trained against a one-seed base must not resume from a five-seed
+    # checkpoint: det is a CONDITIONING channel, so changing the base changes
+    # the input distribution, not just the target.
+    ck = CKPT / ("last.pt" if a.arms != "all" else "last_5seed.pt")
     if ck.exists():
         net.load_state_dict(torch.load(ck, map_location=device)["model"])
         print(f"resumed from {ck}")
@@ -145,8 +174,13 @@ def main(a):
         print(f"member {m+1}/{a.members}", flush=True)
 
     OUT.mkdir(parents=True, exist_ok=True)
-    np.save(OUT / "ensemble_test.npy", mem)
-    print(f"wrote {OUT/'ensemble_test.npy'} {mem.shape}")
+    # Separate filenames so a 5-seed run cannot overwrite the scored
+    # single-seed one; score_diffusion.py takes --ens and derives its
+    # scorecard name, so both can be compared directly.
+    name = ("ensemble_test.npy" if a.arms != "all"
+            else "ensemble_test_5seed.npy")
+    np.save(OUT / name, mem)
+    print(f"wrote {OUT/name} {mem.shape}")
 
 
 if __name__ == "__main__":
@@ -163,4 +197,6 @@ if __name__ == "__main__":
     p.add_argument("--chunk", type=int, default=64)
     p.add_argument("--device", default="cuda")
     p.add_argument("--sample-only", action="store_true")
+    p.add_argument("--arms", default="one", choices=["one", "all"],
+                   help="deterministic base: one seed, or the product's five")
     main(p.parse_args())

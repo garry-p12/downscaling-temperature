@@ -32,6 +32,11 @@ mkdir -p logs
 echo "=== node $(hostname)  $(date)"
 export PYTHON="${WORK}/miniforge3/envs/dsc/bin/python"
 export DOWNSCALE_MAX_WORKERS=8
+# ARMS=all conditions on the 5-seed deterministic mean instead of one seed,
+# which is the only way to compare ensemble-mean RMSE against
+# evaluation/stochastic.py fairly - it perturbs the 5-seed field. Writes to
+# its own checkpoint and ensemble filename, so it cannot clobber the
+# single-seed result.
 $PYTHON -u scripts/train_diffusion.py --device cuda --epochs "${EPOCHS:-60}" \
-    --members 25 --steps 24
+    --members 25 --steps 24 --arms "${ARMS:-one}"
 echo "=== done $(date)"
