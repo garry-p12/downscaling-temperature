@@ -1,0 +1,280 @@
+"""Does training at a finer grid buy skill? Measured with models, not inference.
+
+RESOLUTION_GUIDANCE.md answers the proposal's resolution question from
+INFORMATION CONTENT: how much variance lives below each scale in AORC truth.
+That says what is there to win. It does not say whether a model can win it.
+This trains DeepSD natively at 25 km, 10 km and 5 km and asks directly.
+
+WHY THERE IS NO CROSS-GRID RMSE COLUMN WORTH READING
+    RMSE is not comparable across grids and no amount of care makes it so.
+    A 25 km cell averages 625 km2 and a 5 km cell 25 km2, so the truth itself
+    is a different quantity, the representativeness error against a point
+    thermometer differs by 5x in RMS, and the variance available to be wrong
+    about grows as the cell shrinks. A table that puts the three in one column
+    is wrong by construction; the own-grid column below is printed only
+    because leaving it out invites someone to compute it themselves.
+
+    The obvious fix - aggregate everything to the coarsest grid - does not
+    work here either, because the grids are not nested. build_target_grid
+    snaps the domain outward independently at each resolution, giving 38x40,
+    93x100 and 185x200: 185 is not 2x93. Block-averaging 5 km to 10 km would
+    silently straddle cell boundaries.
+
+    So every comparable quantity here is referenced to PHYSICS rather than to
+    grid indices:
+
+      effective resolution   the finest wavelength still reproduced with
+                             coherence >= 0.5, in km. Grid-independent by
+                             construction, and the direct answer to "which
+                             resolution of data can be used".
+      station skill          44 ISD thermometers. The same 44 points at every
+                             grid, so this is the one accuracy number that IS
+                             comparable - and the one where a finer cell
+                             should help, since it shrinks sigma_rep.
+      station CRPS           the same, for the calibrated ensemble, which is
+                             the proposal's "uncertainty calibrated with
+                             respect to resolution".
+
+    Watch the distinct-cells column. At 25 km several stations fall in the
+    same cell, which caps how finely a point panel can referee a coarse grid
+    at all - a limit on the measurement, not on the model.
+
+Usage:
+    python scripts/resolution_skill.py
+"""
+from __future__ import annotations
+
+import gzip
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
+os.environ.setdefault("DOWNSCALE_MAX_WORKERS", "4")
+
+from evaluation.fields import Store, predict_all                 # noqa: E402
+from evaluation.offset_correction import (ridge_fit_predict,      # noqa: E402
+                                          subregion_means)
+from evaluation.spectral import radial_spectrum                   # noqa: E402
+from evaluation.station_panel import CACHE, MIN_HOURS, load_panel  # noqa: E402
+from evaluation.stochastic import (crps, fit_error_model,         # noqa: E402
+                                   make_full_ensemble)
+
+OUT = REPO / "outputs" / "resolution"
+SEEDS = (1337, 7, 42)
+COH_FLOOR = 0.5
+DRAWS = 8
+
+GRIDS = [
+    # tag, config, store, checkpoint prefix
+    ("25 km", "configs/data_sc_25km.yaml", "data_store_sc/km25/dataset.zarr", "25km"),
+    ("10 km", "configs/data_sc_aorc.yaml", "data_store_sc/aorc/dataset.zarr", "aorc"),
+    ("5 km", "configs/data_sc_5km.yaml", "data_store_sc/km5/dataset.zarr", "5km"),
+]
+
+
+def station_obs(usaf, wban, year):
+    f = CACHE / f"{usaf}-{wban}-{year}.gz"
+    if not f.exists():
+        return None
+    with gzip.open(f, "rt") as fh:
+        d = pd.read_fwf(fh, header=None,
+                        colspecs=[(0, 4), (5, 7), (8, 11), (11, 13), (13, 19)],
+                        names=["y", "m", "d", "h", "tmp"])
+    d = d[d.tmp > -9000]
+    if d.empty:
+        return None
+    t = pd.to_datetime(dict(year=d.y, month=d.m, day=d.d), errors="coerce")
+    d = d.assign(t=t).dropna(subset=["t"])
+    g = (d.tmp / 10.0).groupby(d.t)
+    return g.mean()[g.count() >= MIN_HOURS]
+
+
+def hav(a, b, c, d):
+    R = 6371.0
+    p1, p2 = np.radians(a), np.radians(c)
+    h = (np.sin((p2 - p1) / 2) ** 2
+         + np.cos(p1) * np.cos(p2) * np.sin(np.radians(d - b) / 2) ** 2)
+    return 2 * R * np.arcsin(np.sqrt(h))
+
+
+def effective_resolution(spec, dx_km):
+    """Finest wavelength whose coherence is still >= COH_FLOOR.
+
+    Walked from coarse to fine and stopped at the first band that falls below
+    the floor, rather than taking the finest band that happens to pass. The
+    coherence curve is noisy at the smallest scales, where few radial bins
+    contribute, and a single lucky bin would otherwise report a resolution the
+    field does not have.
+
+    Bands finer than 2*dx are dropped first. A radial bin of a 2D spectrum runs
+    out to the corner of the frequency plane, |k| = sqrt(2) * k_nyquist, so
+    wavelengths down to 1.41*dx appear in the output - 15 km on a 10 km grid.
+    Those bins exist, but they sample only near-diagonal directions, so a
+    coherence computed there is not a statement about the grid's resolution.
+    Without this floor the 10 km grid reports an effective resolution of 15 km,
+    which is below its own Nyquist wavelength and cannot be true.
+    """
+    rows = sorted((r for r in spec if r["wavelength_km"] >= 2.0 * dx_km),
+                  key=lambda r: -r["wavelength_km"])
+    best = None
+    for r in rows:
+        if r["coherence"] < COH_FLOOR:
+            break
+        best = r["wavelength_km"]
+    return best
+
+
+def one_grid(tag, cfg, store_path, prefix):
+    # Both guards run BEFORE the Store is opened: a missing store raises rather
+    # than returning empty, and opening one is not free.
+    if not (REPO / store_path).exists():
+        print(f"  {tag}: {store_path} not built yet, skipping")
+        return None
+    arms = [f"{prefix}_s{s}" for s in SEEDS]
+    arms = [a for a in arms if (REPO / "checkpoints" / a / "last.pt").exists()]
+    if not arms:
+        print(f"  {tag}: no checkpoints matching {prefix}_s*, skipping")
+        return None
+
+    st = Store(store_path, cfg_name=cfg)
+    tr, te, hold, land = st.i_train, st.i_test, st.m_hold, st.land
+    dx, (i0, i1, j0, j1) = st.dx_km, st.box
+    truth = st.to_absolute(st.truth())
+
+    fill = lambda F, idx: np.where(
+        np.isfinite(F[idx]), F[idx],
+        np.nanmean(np.where(land, F[idx], np.nan), axis=(1, 2))[:, None, None])
+
+    dets = []
+    for a in arms:
+        anom = st.truth() - predict_all(st, a, "last")
+        X = subregion_means(anom, st.m_train, *st.shape, k=6, dx_km=dx)
+        est = ridge_fit_predict(X, anom[:, hold].mean(1), tr)
+        dets.append(st.to_absolute(predict_all(st, a, "last")) + est[:, None, None])
+    det = np.mean(dets, axis=0)
+
+    rmse_own = float(np.sqrt(np.nanmean((det[te] - truth[te])[:, hold] ** 2)))
+
+    # Spectrum over the holdout box, per-day mean removed so the comparison is
+    # of structure and not of the daily offset the correction already handles.
+    crop = lambda F: (F[te][:, i0:i1, j0:j1]
+                      - F[te][:, i0:i1, j0:j1].mean((1, 2))[:, None, None])
+    spec = radial_spectrum(crop(det), crop(truth), dx_km=dx)
+    eff = effective_resolution(spec, dx)
+    amp30 = float(np.mean([r["amplitude_ratio"] for r in spec
+                           if r["wavelength_km"] <= 30.0] or [np.nan]))
+
+    # ---- stations: the one comparable accuracy number -------------------- #
+    panel = [s for s in load_panel(st)
+             if station_obs(s["usaf"], s["wban"], 2023) is not None]
+    cells = {(s["row"], s["col"]) for s in panel}
+    times = st.times[te]
+
+    model = fit_error_model(fill(dets[0], tr), fill(truth, tr), hold, dx)
+    ens = np.concatenate([make_full_ensemble(fill(d, te), model, dx, DRAWS,
+                                             seed=1000 + k)
+                          for k, d in enumerate(dets)])
+
+    # sigma_rep at THIS grid, from the 0-30 km station-pair structure function.
+    # A pair difference of two point series exceeds the same difference taken
+    # from the grid by exactly 2*sigma_rep^2, so the gap measures how much of a
+    # station's variance the cell cannot represent. It is grid-dependent by
+    # construction - that dependence is the answer to "calibrate uncertainty
+    # with respect to resolution" - so it has to be remeasured per grid rather
+    # than carried over from the 10 km product.
+    obs = {s["key"]: station_obs(s["usaf"], s["wban"], 2023) for s in panel}
+    sf_s, sf_g = [], []
+    for a in range(len(panel)):
+        for b in range(a + 1, len(panel)):
+            s1, s2 = panel[a], panel[b]
+            if hav(s1["lat"], s1["lon"], s2["lat"], s2["lon"]) >= 30.0:
+                continue
+            o1, o2 = obs[s1["key"]], obs[s2["key"]]
+            common = o1.index.intersection(o2.index).intersection(times)
+            if len(common) < 150:
+                continue
+            ig = times.get_indexer(common)
+            sf_s.append(np.nanvar(o1.reindex(common).values
+                                  - o2.reindex(common).values))
+            sf_g.append(np.nanvar(truth[te][ig, s1["row"], s1["col"]]
+                                  - truth[te][ig, s2["row"], s2["col"]]))
+    srep = (float(np.sqrt(max(np.mean(sf_s) - np.mean(sf_g), 0.0) / 2.0))
+            if sf_s else float("nan"))
+
+    rng = np.random.default_rng(7)
+    se, ce = [], []
+    for s in panel:
+        o = station_obs(s["usaf"], s["wban"], 2023)
+        common = o.index.intersection(times)
+        if len(common) < 100:
+            continue
+        ig = times.get_indexer(common)
+        ov = o.reindex(common).values
+        se.append((det[te][ig, s["row"], s["col"]] - ov) ** 2)
+        # sigma_rep is added to the MEMBERS, not subtracted from the score: the
+        # ensemble is a claim about a cell mean and the observation is a point,
+        # so the comparison is only fair once the members carry the point-vs-cell
+        # term. Omitting it makes every grid look under-dispersed, and makes the
+        # coarse grids look worst for a reason that is not their model's fault.
+        e = ens[:, ig, s["row"], s["col"]]
+        ev = e + rng.standard_normal(e.shape).astype("float32") * srep
+        ce.append(crps(ev, ov))
+
+    return dict(tag=tag, shape=list(st.shape), dx_km=dx, seeds=len(arms),
+                hold_cells=int(hold.sum()), rmse_own=rmse_own,
+                eff_res_km=eff, amp_below_30km=amp30,
+                stations=len(se), distinct_cells=len(cells),
+                sigma_rep=srep, close_pairs=len(sf_s),
+                rmse_station=float(np.sqrt(np.mean(np.concatenate(se)))),
+                crps_station=float(np.mean(ce)), members=ens.shape[0])
+
+
+def main():
+    rows = []
+    for g in GRIDS:
+        print(f"=== {g[0]}")
+        r = one_grid(*g)
+        if r:
+            rows.append(r)
+    if not rows:
+        print("nothing to report"); return
+
+    print(f"\n{'grid':<8}{'shape':>10}{'seeds':>6}{'eff res':>9}"
+          f"{'amp<30':>8}{'stn RMSE':>10}{'stn CRPS':>10}{'sig_rep':>9}"
+          f"{'cells':>9}{'own RMSE':>11}")
+    print(f"{'':<8}{'':>10}{'':>6}{'(km)':>9}{'':>8}{'(degC)':>10}"
+          f"{'(degC)':>10}{'(degC)':>9}{'distinct':>9}{'(NOT cmp)':>11}")
+    for r in rows:
+        eff = f"{r['eff_res_km']:.0f}" if r["eff_res_km"] else "none"
+        shp = f"{r['shape'][0]}x{r['shape'][1]}"
+        print(f"{r['tag']:<8}{shp:>10}{r['seeds']:>6}{eff:>9}"
+              f"{r['amp_below_30km']:>8.3f}{r['rmse_station']:>10.4f}"
+              f"{r['crps_station']:>10.4f}{r['sigma_rep']:>9.4f}"
+              f"{str(r['stations']) + '/' + str(r['distinct_cells']):>9}"
+              f"{r['rmse_own']:>11.4f}")
+
+    print(f"\nRead the two rightmost columns with care.")
+    print(f"  stn RMSE / stn CRPS are against the SAME 44 thermometers at every")
+    print(f"  grid, so they are comparable. own RMSE is each model against its")
+    print(f"  own truth on its own grid: three different quantities, printed")
+    print(f"  only so nobody recomputes it and compares them.")
+    print(f"  'cells' is stations / distinct grid cells they occupy. Where those")
+    print(f"  differ, the panel cannot resolve the grid it is judging.")
+    print(f"  sig_rep is the point-vs-cell term, measured on each grid's own")
+    print(f"  station pairs and ADDED to that grid's members before CRPS. It")
+    print(f"  should fall as the cell shrinks; if it does not, the finer grid is")
+    print(f"  not actually resolving more of what a thermometer sees.")
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    (OUT / "resolution_skill.json").write_text(json.dumps(rows, indent=1))
+    print(f"\nwrote {OUT / 'resolution_skill.json'}")
+
+
+if __name__ == "__main__":
+    main()
