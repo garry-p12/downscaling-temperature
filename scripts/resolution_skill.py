@@ -302,11 +302,16 @@ def main():
               f"{str(r['stations']) + '/' + str(r['distinct_cells']):>9}"
               f"{r['rmse_own']:>11.4f}")
 
+    # The count comes from the data, not the caption. A hardcoded "44" here
+    # would keep printing after the panels changed, which is how a label
+    # outlives the thing it describes.
+    n = min(r["stations"] for r in rows)
     print(f"\nRead the two rightmost columns with care.")
-    print(f"  stn RMSE / stn CRPS are against the SAME 44 thermometers at every")
-    print(f"  grid, so they are comparable. own RMSE is each model against its")
-    print(f"  own truth on its own grid: three different quantities, printed")
-    print(f"  only so nobody recomputes it and compares them.")
+    print(f"  stn RMSE / stn CRPS are against the same {n} thermometers at")
+    print(f"  every grid - the intersection of the panels - so they are")
+    print(f"  comparable. own RMSE is each model against its own truth on its")
+    print(f"  own grid: different quantities per row, printed only so nobody")
+    print(f"  recomputes it and compares them.")
     print(f"  'cells' is stations / distinct grid cells they occupy. Where those")
     print(f"  differ, the panel cannot resolve the grid it is judging.")
     print(f"  sig_rep is the point-vs-cell term, measured on each grid's own")
