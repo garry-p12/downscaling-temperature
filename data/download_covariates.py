@@ -283,7 +283,12 @@ def fetch_landcover_mrlc(domain: dict, out_dir: Path,
     if unmapped:
         print(f"[landcover] {unmapped} px ({100 * unmapped / codes.size:.2f}%) "
               f"outside the legend -> 0 (water/nodata)")
-    present = sorted(int(v) for v in np.unique(codes) if v)
+    # Drop non-finite before casting. merge_arrays fills gaps between tiles
+    # with NaN, so np.unique carries one through and int(nan) raises - after
+    # the raster has already been written, which makes this look like a fetch
+    # failure when the file on disk is fine.
+    uniq = np.unique(codes)
+    present = sorted(int(v) for v in uniq[np.isfinite(uniq)] if v)
     res_m = (dom["lon_max"] - dom["lon_min"]) / mosaic.shape[-1] * 111_000
     print(f"[landcover] wrote {dest} {tuple(mosaic.shape)} (~{res_m:.0f} m/px); "
           f"NLCD classes present: {present}")
