@@ -309,10 +309,26 @@ if __name__ == "__main__":
                     help="zarr whose grid the panel is built for / scored on")
     ap.add_argument("--panel-out", default=None,
                     help="override the per-resolution panel filename")
+    # Store.res_m reads grid.target_res_m from the CONFIG, not from the zarr,
+    # and Store builds its lat/lon from that config too. Without this flag a
+    # panel for the 25 km store would be laid out on the 10 km grid and then
+    # stamped res_m = 10000, so every row/col in it would be wrong.
+    ap.add_argument("--config", default=None,
+                    help="config the store was built with; required for any "
+                         "grid other than the 10 km default")
     a = ap.parse_args()
     if a.build_panel:
         from evaluation.fields import Store
-        build_panel(Store(a.store or "data_store_sc/aorc/dataset.zarr"),
-                    a.panel_out)
+        st = Store(a.store or "data_store_sc/aorc/dataset.zarr",
+                   cfg_name=a.config)
+        # The config and the store must describe the same grid. They can
+        # disagree silently: holdout_bounds reads the zarr while lat/lon come
+        # from the config, so a mismatch produces a panel rather than an error.
+        if st.LAT.shape != st.shape:
+            raise SystemExit(
+                f"--config describes a {st.LAT.shape[0]}x{st.LAT.shape[1]} grid "
+                f"but {a.store} is {st.shape[0]}x{st.shape[1]}. Pass the config "
+                f"this store was built with.")
+        build_panel(st, a.panel_out)
     else:
         main(a.years, a.models, a.fetch, a.out, a.device, a.store)

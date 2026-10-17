@@ -37,6 +37,22 @@ for spec in "25km:configs/data_sc_25km.yaml:data_store_sc/km25/dataset.zarr" \
     DOWNSCALE_CONFIG_data="$cfg" $PYTHON -u -m data.build_dataset \
         || { echo "!!! $tag build failed"; continue; }
     $PYTHON -m data.check_store "$store" --channels 21 --days 1826 \
-        || echo "!!! $tag did not validate"
+        || { echo "!!! $tag did not validate"; continue; }
+done
+
+# The station panel stores row/col as GRID INDICES, so the 10 km panel is
+# simply wrong on another grid. load_panel checks res_m and shape against the
+# store and raises rather than reusing a stale file, so scoring at 25 km or
+# 5 km fails without this - built here, while the store is known good, rather
+# than discovered missing by six training jobs.
+for spec in "25km:configs/data_sc_25km.yaml:data_store_sc/km25/dataset.zarr" \
+            "5km:configs/data_sc_5km.yaml:data_store_sc/km5/dataset.zarr"; do
+    tag="${spec%%:*}"; rest="${spec#*:}"; cfg="${rest%%:*}"; store="${rest#*:}"
+    [ -d "$store" ] || continue
+    echo "=============== $tag station panel  $(date +%H:%M:%S)"
+    # --config is not optional here: Store reads target_res_m from the config,
+    # so without it the panel is laid out on the 10 km grid and stamped 10 km.
+    $PYTHON -m evaluation.station_panel --build-panel --store "$store" \
+        --config "$cfg" || echo "!!! $tag panel failed"
 done
 echo "=== done $(date)"
