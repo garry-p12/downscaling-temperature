@@ -80,6 +80,12 @@ POWER_CHANNELS = {
     "T2M": "coarse_tmp",                 # degC, the existing predictor
     "T2M_MIN": "coarse_tmp",             # for a daily-minimum target
     "T2M_MAX": "coarse_tmp",             # for a daily-maximum target
+    # Same aliasing for a non-temperature target: the channel is "the coarse
+    # predictor matching this target", so a solar store feeds the model
+    # downward shortwave under the name coarse_tmp and the model config,
+    # channel list and every downstream script stay fixed. Only one of these
+    # is ever present in a given store.
+    "ALLSKY_SFC_SW_DWN": "coarse_tmp",   # for a shortwave target
     "WS2M": "coarse_wind",               # m/s at 2 m
     "RH2M": "coarse_rh",                 # %
     "T2MDEW": "coarse_dewpt",            # degC dewpoint

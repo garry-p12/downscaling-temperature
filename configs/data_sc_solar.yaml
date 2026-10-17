@@ -1,0 +1,33 @@
+# South-Central store with downward shortwave radiation as the target.
+#
+# WHY A SECOND VARIABLE. The proposal states that "there is no unique model
+# that will be best for all the parameters of interest", and every result in
+# this project so far is temperature. Solar is the sharpest test available and
+# the one Austin Energy cares about most: it drives both PV generation and
+# building cooling load, and its spatial structure is set by cloud fields
+# rather than by terrain - so the terrain-locked/day-varying split that
+# organises every temperature result here should NOT carry over.
+#
+# Clean source pairing, unlike wind: POWER ALLSKY_SFC_SW_DWN against AORC
+# DSWRF_surface, both downward shortwave at the surface in W/m^2. (Wind would
+# need POWER WS10M, which is not downloaded, because AORC carries 10 m
+# UGRD/VGRD while the POWER data here is WS2M.)
+#
+# Usage:
+#   DOWNSCALE_CONFIG_data=configs/data_sc_solar.yaml \
+#       python -m data.download_aorc --start 2019-01-01 --end 2023-12-31
+#   DOWNSCALE_CONFIG_data=configs/data_sc_solar.yaml python -m data.build_dataset
+extends: data_sc_super
+
+truth_source: "aorc"
+
+sources:
+  aorc:
+    variables: ["DSWRF_surface"]
+  power:
+    parameter: "ALLSKY_SFC_SW_DWN"
+
+dataset:
+  out_zarr: "data_store_sc/solar/dataset.zarr"
+  chunks:
+    time: 1

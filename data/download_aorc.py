@@ -118,6 +118,13 @@ def main(start: str, end: str, keep_hourly: bool,
     for year in range(t0.year, t1.year + 1):
         tag = "hourly" if keep_hourly else (
             "daily" if stat == "mean" else f"daily{stat}")
+        # A non-temperature variable gets its own filename. Without this a
+        # solar or wind store would be written to aorc_<domain>_<year>_daily
+        # and silently overwrite the temperature one that every existing
+        # result depends on.
+        var0 = src["variables"][0]
+        if var0 != "TMP_2maboveground":
+            tag = f"{var0.split('_')[0].lower()}_{tag}"
         out_path = out_dir / f"aorc_{name}_{year}_{tag}.zarr"
         lo = max(t0, pd.Timestamp(f"{year}-01-01"))
         hi = min(t1, pd.Timestamp(f"{year}-12-31 23:00"))
