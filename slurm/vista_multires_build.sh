@@ -30,14 +30,30 @@ for spec in "25km:configs/data_sc_25km.yaml:data_store_sc/km25/dataset.zarr" \
             "5km:configs/data_sc_5km.yaml:data_store_sc/km5/dataset.zarr"; do
     tag="${spec%%:*}"; rest="${spec#*:}"; cfg="${rest%%:*}"; store="${rest#*:}"
     echo "=============== $tag  $(date +%H:%M:%S)"
+
+    # A lock, not just the check_store guard below. This script is submitted to
+    # both gh and gh-dev on purpose, so whichever partition frees first wins -
+    # but check_store only skips a store that is already VALID, and two copies
+    # that start minutes apart both see an absent store and both start building
+    # it, into the same zarr path. That is a write race, and it is silent: it
+    # corrupts the store rather than failing. flock makes the second copy skip.
+    lock="logs/.build_${tag}.lock"
+    exec 9>"$lock"
+    if ! flock -n 9; then
+        echo "    another job holds $lock; skipping $tag"
+        continue
+    fi
+
     if $PYTHON -m data.check_store "$store" --channels 21 --days 1826 >/dev/null 2>&1; then
         echo "    already valid, skipping"
+        flock -u 9
         continue
     fi
     DOWNSCALE_CONFIG_data="$cfg" $PYTHON -u -m data.build_dataset \
-        || { echo "!!! $tag build failed"; continue; }
+        || { echo "!!! $tag build failed"; flock -u 9; continue; }
     $PYTHON -m data.check_store "$store" --channels 21 --days 1826 \
-        || { echo "!!! $tag did not validate"; continue; }
+        || { echo "!!! $tag did not validate"; flock -u 9; continue; }
+    flock -u 9
 done
 
 # The station panel stores row/col as GRID INDICES, so the 10 km panel is
