@@ -86,17 +86,23 @@ def fetch(usaf: str, wban: str, year: int) -> pd.Series | None:
 ISD_HISTORY = ("https://www.ncei.noaa.gov/pub/data/noaa/isd-history.csv")
 
 
-def panel_path(store=None) -> Path:
+def panel_path(store=None, res_m: float | None = None) -> Path:
     """Where this grid's panel lives.
 
     One file per resolution, never one file reused. `row`/`col` are grid
     indices, so a 5 km panel and a 10 km panel are different objects that
     happen to describe the same thermometers; sharing a filename would mean
     one silently overwriting the other on whichever job ran last.
+
+    `res_m` answers the same question without opening a store, which lets a
+    caller comparing several grids read their panels before deciding which
+    stations all of them share.
     """
-    if store is None or abs(store.res_m - 10000.0) < 1.0:
+    if res_m is None:
+        res_m = 10000.0 if store is None else store.res_m
+    if abs(res_m - 10000.0) < 1.0:
         return PANEL                       # the original 10 km panel, unmoved
-    return PANEL.with_name(f"station_panel_{store.dx_km:g}km.json")
+    return PANEL.with_name(f"station_panel_{res_m / 1000.0:g}km.json")
 
 
 def load_panel(store=None) -> list[dict]:

@@ -27,10 +27,20 @@ WHY THERE IS NO CROSS-GRID RMSE COLUMN WORTH READING
                              coherence >= 0.5, in km. Grid-independent by
                              construction, and the direct answer to "which
                              resolution of data can be used".
-      station skill          44 ISD thermometers. The same 44 points at every
-                             grid, so this is the one accuracy number that IS
-                             comparable - and the one where a finer cell
-                             should help, since it shrinks sigma_rep.
+      station skill          ISD thermometers, restricted to those every grid
+                             shares. This is the one accuracy number that IS
+                             comparable, and the one where a finer cell should
+                             help, since it shrinks sigma_rep.
+
+                             The restriction is not a formality. The holdout
+                             box is specified in lat/lon and snapped to grid
+                             indices independently at each resolution, so the
+                             three boxes are not the same region: 45 stations
+                             fall inside at 10 km and 46 at both 25 km and
+                             5 km, the extra one being Palacios Municipal on
+                             the Gulf coast, near an edge. Scoring each grid on
+                             its own panel would compare different station
+                             sets and call the difference resolution.
       station CRPS           the same, for the calibrated ensemble, which is
                              the proposal's "uncertainty calibrated with
                              respect to resolution".
@@ -57,11 +67,13 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 os.environ.setdefault("DOWNSCALE_MAX_WORKERS", "4")
 
+from common.config import load_config                            # noqa: E402
 from evaluation.fields import Store, predict_all                 # noqa: E402
 from evaluation.offset_correction import (ridge_fit_predict,      # noqa: E402
                                           subregion_means)
 from evaluation.spectral import radial_spectrum                   # noqa: E402
-from evaluation.station_panel import CACHE, MIN_HOURS, load_panel  # noqa: E402
+from evaluation.station_panel import (CACHE, MIN_HOURS,           # noqa: E402
+                                      load_panel, panel_path)
 from evaluation.stochastic import (crps, fit_error_model,         # noqa: E402
                                    make_full_ensemble)
 
@@ -130,7 +142,35 @@ def effective_resolution(spec, dx_km):
     return best
 
 
-def one_grid(tag, cfg, store_path, prefix):
+def common_station_keys(grids):
+    """Station keys present in every grid's panel, read straight from disk.
+
+    Done before any store is opened, so the intersection is known before the
+    first grid is scored.
+    """
+    sets = []
+    for tag, cfg_name, store_path, _ in grids:
+        if not (REPO / store_path).exists():
+            continue
+        cfg = load_config(cfg_name)
+        f = panel_path(res_m=float(cfg["grid"]["target_res_m"]))
+        if not f.exists():
+            print(f"  {tag}: {f.name} missing; build it with "
+                  f"station_panel --build-panel --store {store_path} "
+                  f"--config {cfg_name}")
+            return None
+        doc = json.loads(f.read_text())
+        rows = doc["stations"] if isinstance(doc, dict) else doc
+        sets.append({r["key"] for r in rows})
+        print(f"  {tag}: {len(rows)} stations in {f.name}")
+    if not sets:
+        return None
+    common = set.intersection(*sets)
+    print(f"  scoring the {len(common)} station(s) every grid shares")
+    return common
+
+
+def one_grid(tag, cfg, store_path, prefix, keep=None):
     # Both guards run BEFORE the Store is opened: a missing store raises rather
     # than returning empty, and opening one is not free.
     if not (REPO / store_path).exists():
@@ -172,7 +212,8 @@ def one_grid(tag, cfg, store_path, prefix):
 
     # ---- stations: the one comparable accuracy number -------------------- #
     panel = [s for s in load_panel(st)
-             if station_obs(s["usaf"], s["wban"], 2023) is not None]
+             if (keep is None or s["key"] in keep)
+             and station_obs(s["usaf"], s["wban"], 2023) is not None]
     cells = {(s["row"], s["col"]) for s in panel}
     times = st.times[te]
 
@@ -236,10 +277,12 @@ def one_grid(tag, cfg, store_path, prefix):
 
 
 def main():
+    print("=== station panels")
+    keep = common_station_keys(GRIDS)
     rows = []
     for g in GRIDS:
         print(f"=== {g[0]}")
-        r = one_grid(*g)
+        r = one_grid(*g, keep=keep)
         if r:
             rows.append(r)
     if not rows:
