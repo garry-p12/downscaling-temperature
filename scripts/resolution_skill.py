@@ -187,25 +187,40 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
     dx, (i0, i1, j0, j1) = st.dx_km, st.box
     truth = st.to_absolute(st.truth())
 
-    fill = lambda F, idx: np.where(
-        np.isfinite(F[idx]), F[idx],
-        np.nanmean(np.where(land, F[idx], np.nan), axis=(1, 2))[:, None, None])
+    # Takes an ALREADY-SLICED (T, H, W) stack, not a full field plus an index.
+    fill = lambda G: np.where(
+        np.isfinite(G), G,
+        np.nanmean(np.where(land, G, np.nan), axis=(1, 2))[:, None, None])
 
-    dets = []
+    # Per-seed fields are sliced to the split they are needed on and never held
+    # full-period for every seed at once. At 5 km one (1826, 185, 200) float32
+    # array is 270 MB, and np.mean over a list of three STACKS them and
+    # promotes to float64 - 15 GB, which is exactly how this died the first
+    # time it reached the 5 km grid. Only three things are needed downstream:
+    # the seed-mean on test, seed 0 on train (for the error model), and each
+    # seed on test (for the ensemble).
+    det_te, det0_tr, seed_te = None, None, []
     for a in arms:
-        anom = st.truth() - predict_all(st, a, "last")
+        pa = predict_all(st, a, "last")          # anomaly space, cached
+        anom = st.truth() - pa
         X = subregion_means(anom, st.m_train, *st.shape, k=6, dx_km=dx)
         est = ridge_fit_predict(X, anom[:, hold].mean(1), tr)
-        dets.append(st.to_absolute(predict_all(st, a, "last")) + est[:, None, None])
-    det = np.mean(dets, axis=0)
+        d = st.to_absolute(pa) + est[:, None, None]
+        seed_te.append(d[te].astype("float32"))
+        if det0_tr is None:
+            det0_tr = d[tr].astype("float32")
+        det_te = (seed_te[-1].copy() if det_te is None
+                  else det_te + seed_te[-1])
+        del pa, anom, d
+    det_te /= len(seed_te)
 
-    rmse_own = float(np.sqrt(np.nanmean((det[te] - truth[te])[:, hold] ** 2)))
+    rmse_own = float(np.sqrt(np.nanmean((det_te - truth[te])[:, hold] ** 2)))
 
     # Spectrum over the holdout box, per-day mean removed so the comparison is
     # of structure and not of the daily offset the correction already handles.
-    crop = lambda F: (F[te][:, i0:i1, j0:j1]
-                      - F[te][:, i0:i1, j0:j1].mean((1, 2))[:, None, None])
-    spec = radial_spectrum(crop(det), crop(truth), dx_km=dx)
+    crop = lambda G: (G[:, i0:i1, j0:j1]
+                      - G[:, i0:i1, j0:j1].mean((1, 2))[:, None, None])
+    spec = radial_spectrum(crop(det_te), crop(truth[te]), dx_km=dx)
     eff = effective_resolution(spec, dx)
     # Undefined, not missing, on a coarse grid: a 25 km cell has a Nyquist
     # wavelength of 50 km, so no band at or below 30 km exists to average.
@@ -216,13 +231,20 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
     panel = [s for s in load_panel(st)
              if (keep is None or s["key"] in keep)
              and station_obs(s["usaf"], s["wban"], 2023) is not None]
-    cells = {(s["row"], s["col"]) for s in panel}
     times = st.times[te]
 
-    model = fit_error_model(fill(dets[0], tr), fill(truth, tr), hold, dx)
-    ens = np.concatenate([make_full_ensemble(fill(d, te), model, dx, DRAWS,
-                                             seed=1000 + k)
-                          for k, d in enumerate(dets)])
+    model = fit_error_model(fill(det0_tr), fill(truth[tr]), hold, dx)
+    # Generated per seed and reduced to station columns immediately. The full
+    # (M, T, H, W) ensemble is 1.3 GB at 5 km and only the panel's columns are
+    # ever read from it, so keeping all of it would be the same mistake again
+    # in a different place.
+    ij = [(sp["row"], sp["col"]) for sp in panel]
+    cols = []
+    for k, d in enumerate(seed_te):
+        e = make_full_ensemble(fill(d), model, dx, DRAWS, seed=1000 + k)
+        cols.append(np.stack([e[:, :, i, j] for i, j in ij], axis=-1))
+        del e
+    ens_cols = np.concatenate(cols)          # (members, days, stations)
 
     # sigma_rep at THIS grid, from the 0-30 km station-pair structure function.
     # A pair difference of two point series exceeds the same difference taken
@@ -251,36 +273,41 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
             if sf_s else float("nan"))
 
     rng = np.random.default_rng(7)
-    se, ce, per_stn = [], [], {}
-    for s in panel:
+    se, ce, per_stn, scored_cells = [], [], {}, set()
+    for si, s in enumerate(panel):
         o = station_obs(s["usaf"], s["wban"], 2023)
         common = o.index.intersection(times)
         if len(common) < 100:
             continue
         ig = times.get_indexer(common)
         ov = o.reindex(common).values
-        e2 = (det[te][ig, s["row"], s["col"]] - ov) ** 2
+        e2 = (det_te[ig, s["row"], s["col"]] - ov) ** 2
         se.append(e2)
         # Per station, so grids can be compared on the SAME sites pairwise.
         # A difference of means over 45 sites says nothing about whether the
         # ordering would survive another year or another seed.
         per_stn[s["key"]] = float(np.sqrt(np.mean(e2)))
+        # Counted over the stations actually SCORED, not over the panel. Taking
+        # it from the panel mixed denominators and printed "44/45" at 5 km -
+        # 44 stations in 45 cells, which is impossible on its face.
+        scored_cells.add((s["row"], s["col"]))
         # sigma_rep is added to the MEMBERS, not subtracted from the score: the
         # ensemble is a claim about a cell mean and the observation is a point,
         # so the comparison is only fair once the members carry the point-vs-cell
         # term. Omitting it makes every grid look under-dispersed, and makes the
         # coarse grids look worst for a reason that is not their model's fault.
-        e = ens[:, ig, s["row"], s["col"]]
+        e = ens_cols[:, ig, si]
         ev = e + rng.standard_normal(e.shape).astype("float32") * srep
         ce.append(crps(ev, ov))
 
     return dict(tag=tag, shape=list(st.shape), dx_km=dx, seeds=len(arms),
                 hold_cells=int(hold.sum()), rmse_own=rmse_own,
                 eff_res_km=eff, amp_below_30km=amp30,
-                stations=len(se), distinct_cells=len(cells),
+                stations=len(se), distinct_cells=len(scored_cells),
                 sigma_rep=srep, close_pairs=len(sf_s),
                 rmse_station=float(np.sqrt(np.mean(np.concatenate(se)))),
-                crps_station=float(np.mean(ce)), members=ens.shape[0],
+                crps_station=float(np.mean(ce)),
+                members=int(ens_cols.shape[0]),
                 per_station=per_stn)
 
 
