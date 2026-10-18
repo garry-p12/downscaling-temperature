@@ -18,7 +18,13 @@ upper bound. If this ceiling is near zero, no interaction scheme could have
 worked and the nulls were inevitable.
 """
 import os, sys
-sys.path.insert(0, "/Users/guruprasadparasnis/downscaling-temperature")
+from pathlib import Path
+
+# Resolved from this file, never hardcoded. An absolute developer path works
+# on the one machine it was written on and fails everywhere else - and here it
+# failed INSIDE a slurm step guarded by `|| true`, so the job exited 0 and the
+# missing result looked like a result that had nothing to say.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 os.environ.setdefault("DOWNSCALE_MAX_WORKERS", "4")
 import numpy as np
 from evaluation.fields import Store, highpass
