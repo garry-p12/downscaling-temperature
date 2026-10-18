@@ -207,6 +207,8 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
                       - F[te][:, i0:i1, j0:j1].mean((1, 2))[:, None, None])
     spec = radial_spectrum(crop(det), crop(truth), dx_km=dx)
     eff = effective_resolution(spec, dx)
+    # Undefined, not missing, on a coarse grid: a 25 km cell has a Nyquist
+    # wavelength of 50 km, so no band at or below 30 km exists to average.
     amp30 = float(np.mean([r["amplitude_ratio"] for r in spec
                            if r["wavelength_km"] <= 30.0] or [np.nan]))
 
@@ -249,7 +251,7 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
             if sf_s else float("nan"))
 
     rng = np.random.default_rng(7)
-    se, ce = [], []
+    se, ce, per_stn = [], [], {}
     for s in panel:
         o = station_obs(s["usaf"], s["wban"], 2023)
         common = o.index.intersection(times)
@@ -257,7 +259,12 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
             continue
         ig = times.get_indexer(common)
         ov = o.reindex(common).values
-        se.append((det[te][ig, s["row"], s["col"]] - ov) ** 2)
+        e2 = (det[te][ig, s["row"], s["col"]] - ov) ** 2
+        se.append(e2)
+        # Per station, so grids can be compared on the SAME sites pairwise.
+        # A difference of means over 45 sites says nothing about whether the
+        # ordering would survive another year or another seed.
+        per_stn[s["key"]] = float(np.sqrt(np.mean(e2)))
         # sigma_rep is added to the MEMBERS, not subtracted from the score: the
         # ensemble is a claim about a cell mean and the observation is a point,
         # so the comparison is only fair once the members carry the point-vs-cell
@@ -273,7 +280,8 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
                 stations=len(se), distinct_cells=len(cells),
                 sigma_rep=srep, close_pairs=len(sf_s),
                 rmse_station=float(np.sqrt(np.mean(np.concatenate(se)))),
-                crps_station=float(np.mean(ce)), members=ens.shape[0])
+                crps_station=float(np.mean(ce)), members=ens.shape[0],
+                per_station=per_stn)
 
 
 def main():
@@ -295,9 +303,11 @@ def main():
           f"{'(degC)':>10}{'(degC)':>9}{'distinct':>9}{'(NOT cmp)':>11}")
     for r in rows:
         eff = f"{r['eff_res_km']:.0f}" if r["eff_res_km"] else "none"
+        a30 = ("  n/a" if not np.isfinite(r["amp_below_30km"])
+               else f"{r['amp_below_30km']:.3f}")
         shp = f"{r['shape'][0]}x{r['shape'][1]}"
         print(f"{r['tag']:<8}{shp:>10}{r['seeds']:>6}{eff:>9}"
-              f"{r['amp_below_30km']:>8.3f}{r['rmse_station']:>10.4f}"
+              f"{a30:>8}{r['rmse_station']:>10.4f}"
               f"{r['crps_station']:>10.4f}{r['sigma_rep']:>9.4f}"
               f"{str(r['stations']) + '/' + str(r['distinct_cells']):>9}"
               f"{r['rmse_own']:>11.4f}")
@@ -312,12 +322,40 @@ def main():
     print(f"  comparable. own RMSE is each model against its own truth on its")
     print(f"  own grid: different quantities per row, printed only so nobody")
     print(f"  recomputes it and compares them.")
+    print(f"  amp<30 is n/a where the grid's Nyquist wavelength is coarser")
+    print(f"  than 30 km - undefined, not missing.")
     print(f"  'cells' is stations / distinct grid cells they occupy. Where those")
     print(f"  differ, the panel cannot resolve the grid it is judging.")
     print(f"  sig_rep is the point-vs-cell term, measured on each grid's own")
     print(f"  station pairs and ADDED to that grid's members before CRPS. It")
     print(f"  should fall as the cell shrinks; if it does not, the finer grid is")
     print(f"  not actually resolving more of what a thermometer sees.")
+
+    # ---- is the ordering real? paired over stations ---------------------- #
+    # Paired, because station-to-station variation dwarfs the difference
+    # between grids: sigma_rep alone ranges 0.278-0.990 degC across this panel,
+    # so an unpaired comparison of means is nearly powerless. The bootstrap is
+    # over STATIONS, which is the unit that varies here; it does not capture
+    # the between-seed component, so a CI that excludes zero means the ordering
+    # is consistent across sites, not that it would survive a reseed.
+    if len(rows) > 1:
+        rng = np.random.default_rng(11)
+        print(f"\npaired station comparison (negative = first grid better)")
+        print(f"{'pair':<18}{'d RMSE':>9}{'95% CI':>20}{'sites':>7}")
+        for a, b in zip(rows, rows[1:]):
+            keys = sorted(set(a["per_station"]) & set(b["per_station"]))
+            d = np.array([b["per_station"][k] - a["per_station"][k]
+                          for k in keys])
+            # resampled means of the paired differences
+            bs = np.array([rng.choice(d, d.size).mean() for _ in range(5000)])
+            lo, hi = np.percentile(bs, [2.5, 97.5])
+            # Sign convention: d = b - a, so d<0 means b is better; the header
+            # says "first grid better" for negative, so negate for display.
+            print(f"{a['tag']+' vs '+b['tag']:<18}{-d.mean():>9.4f}"
+                  f"{f'[{-hi:+.4f}, {-lo:+.4f}]':>20}{len(keys):>7}")
+        print(f"  negative favours the COARSER grid (listed first). A CI that")
+        print(f"  excludes zero means the ordering holds across sites; it does")
+        print(f"  NOT account for between-seed spread.")
 
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "resolution_skill.json").write_text(json.dumps(rows, indent=1))
