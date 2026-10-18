@@ -112,7 +112,10 @@ def one(tag, cfg, store_path, prefix, units):
         amp_sub20=agg(fine_band, "amplitude_ratio"),
         coh_sub20=agg(fine_band, "coherence"),
         sd_ratio=float(hp(P) / hp(T)),
-        fine_sd_truth=hp(T))
+        fine_sd_truth=hp(T),
+        spectrum=[{k: float(r[k]) for k in
+                   ("wavelength_km", "amplitude_ratio", "coherence")}
+                  for r in spec])
 
 
 def main():

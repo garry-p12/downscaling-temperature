@@ -111,8 +111,14 @@ def main(ens_path=None, out_path=None):
     A = crop(T)
     hpT = highpass(T, sigma).std(0)[m].mean()
 
-    def grid(F):
+    curves = {}
+
+    def grid(F, name=None):
         spec = radial_spectrum(crop(F), A, dx_km=st.dx_km)
+        if name:
+            curves[name] = [{k: float(r[k]) for k in
+                             ("wavelength_km", "amplitude_ratio", "coherence")}
+                            for r in spec]
         w = [r["wavelength_km"] for r in spec]
         return dict(
             amp=float(np.mean([r["amplitude_ratio"] for r, x in zip(spec, w) if x <= CUT_KM])),
@@ -120,7 +126,8 @@ def main(ens_path=None, out_path=None):
             sd=float(highpass(F, sigma).std(0)[m].mean() / hpT),
             rmse=float(np.sqrt(np.nanmean((F - T)[:, m] ** 2))))
 
-    rows = [("diffusion member", grid(ens[0])), ("diffusion MEAN", grid(emean))]
+    rows = [("diffusion member", grid(ens[0], "member")),
+            ("diffusion MEAN", grid(emean, "mean"))]
     print(f"\n{'field':<22}{'amp<60':>9}{'coh<60':>9}{'sd ratio':>10}{'RMSE':>9}")
     for n, s in rows:
         print(f"{n:<22}{s['amp']:>9.3f}{s['coh']:>9.3f}{s['sd']:>10.3f}{s['rmse']:>9.4f}")
@@ -199,6 +206,10 @@ def main(ens_path=None, out_path=None):
                ens_path.stem.replace("ensemble_test", "scorecard") + ".json"))
     out.write_text(json.dumps(
         {"grid": {n: s for n, s in rows}, "structure_function": sf_out,
+         "spectrum": curves,
+         # The rank histogram itself, so the calibration panel plots the shape
+         # rather than the single ends/middle ratio summarising it.
+         "rank_hist": [float(x) for x in h], "members": int(M),
          "crps": float(np.mean(ce)), "mean_mae": float(np.mean(cd)),
          "rank_ends_over_middle": float(ratio),
          "incumbent": {"crps": sc["crps"],

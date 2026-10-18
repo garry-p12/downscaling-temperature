@@ -305,6 +305,12 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
                 eff_res_km=eff, amp_below_30km=amp30,
                 stations=len(se), distinct_cells=len(scored_cells),
                 sigma_rep=srep, close_pairs=len(sf_s),
+                # The curve, not just band means: the figures need amplitude
+                # and coherence against wavelength, and recomputing it means
+                # re-running predict_all on a 185x200 grid.
+                spectrum=[{k: float(r[k]) for k in
+                           ("wavelength_km", "amplitude_ratio", "coherence")}
+                          for r in spec],
                 rmse_station=float(np.sqrt(np.mean(np.concatenate(se)))),
                 crps_station=float(np.mean(ce)),
                 members=int(ens_cols.shape[0]),
@@ -367,7 +373,11 @@ def main():
     # is consistent across sites, not that it would survive a reseed.
     if len(rows) > 1:
         rng = np.random.default_rng(11)
-        print(f"\npaired station comparison (negative = first grid better)")
+        # One sign convention everywhere: d is the change in station RMSE
+        # caused by REFINING, so positive means the finer grid is worse. The
+        # earlier "negative favours the coarser grid" phrasing said the same
+        # thing with the opposite sign and disagreed with the figure.
+        print(f"\npaired station comparison: change on REFINING the grid")
         print(f"{'pair':<18}{'d RMSE':>9}{'95% CI':>20}{'sites':>7}")
         for a, b in zip(rows, rows[1:]):
             keys = sorted(set(a["per_station"]) & set(b["per_station"]))
@@ -376,13 +386,13 @@ def main():
             # resampled means of the paired differences
             bs = np.array([rng.choice(d, d.size).mean() for _ in range(5000)])
             lo, hi = np.percentile(bs, [2.5, 97.5])
-            # Sign convention: d = b - a, so d<0 means b is better; the header
-            # says "first grid better" for negative, so negate for display.
-            print(f"{a['tag']+' vs '+b['tag']:<18}{-d.mean():>9.4f}"
-                  f"{f'[{-hi:+.4f}, {-lo:+.4f}]':>20}{len(keys):>7}")
-        print(f"  negative favours the COARSER grid (listed first). A CI that")
-        print(f"  excludes zero means the ordering holds across sites; it does")
-        print(f"  NOT account for between-seed spread.")
+            # d = b - a with a coarser and b finer, so d is already the
+            # effect of refining and is printed unnegated.
+            print(f"{a['tag']+' to '+b['tag']:<18}{d.mean():>9.4f}"
+                  f"{f'[{lo:+.4f}, {hi:+.4f}]':>20}{len(keys):>7}")
+        print(f"  POSITIVE means refining made it WORSE. A CI that excludes")
+        print(f"  zero means the ordering holds across sites; it does NOT")
+        print(f"  account for between-seed spread.")
 
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "resolution_skill.json").write_text(json.dumps(rows, indent=1))
