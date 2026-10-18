@@ -65,3 +65,8 @@ venv/
 
 # OS
 .DS_Store
+
+# Generated reports: large binaries, rebuilt by scripts/make_report_docx.py
+*.docx
+*.pdf
+!image_outputs/**/*.pdf
