@@ -180,7 +180,19 @@ def predict_all(store: Store, arch: str, ckpt: str = "last",
 
     if use_cache:
         CACHE.mkdir(exist_ok=True)
-        np.save(cached, out)
+        # Write then rename, never write in place. np.save straight to `cached`
+        # leaves a truncated .npy if the process dies mid-write - a slurm
+        # timeout, a scancel, an OOM kill - and the next run finds a file where
+        # it expects one. np.load at least raises on a truncated header rather
+        # than returning short data, but the failure then points at the cache
+        # instead of at whatever actually died. os.replace is atomic within a
+        # filesystem, so the cache only ever holds complete arrays.
+        tmp = cached.with_suffix(f".{os.getpid()}.tmp.npy")
+        try:
+            np.save(tmp, out)
+            os.replace(tmp, cached)
+        finally:
+            tmp.unlink(missing_ok=True)
     return out
 
 
