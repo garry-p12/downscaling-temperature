@@ -861,7 +861,48 @@ def sec_resolution(doc):
          "magnitude, measured two different ways. Both refute the prediction "
          "from cell area alone.")
 
-    doc.add_heading("9.5 Operational conclusion", level=2)
+    doc.add_heading("9.5 Filtering the increment does not recover it", level=2)
+    para(doc,
+         "If the penalty is amplitude the model cannot place, the direct "
+         "remedy needs no retraining: low-pass the model's increment over the "
+         "interpolation baseline, keeping the scales it can place and "
+         "discarding the rest.")
+    table(doc,
+          ["Grid", "Best cutoff", "Unfiltered", "Filtered", "Change",
+           "95% CI", "Fine-scale sd ratio"],
+          [["25 km", "60 km", "0.8988", "0.9018", "+0.0026",
+            "[−0.0027, +0.0082]", "0.618 → 0.483"],
+           ["10 km", "35 km", "0.9102", "0.9044", "−0.0048",
+            "[−0.0145, +0.0040]", "0.506 → 0.311"],
+           ["5 km", "25 km", "0.9300", "0.9233", "−0.0055",
+            "[−0.0135, +0.0023]", "0.529 → 0.350"]],
+          caption="Low-passing the increment. Every interval spans zero, and "
+                  "the cutoff is chosen post hoc as the minimum over a "
+                  "seven-point sweep, so the intervals are optimistic.")
+    para(doc,
+         "The remedy fails. At 25 km filtering is simply harmful, and it "
+         "never closes the gap it was built to close: the best filtered 5 km "
+         "model (0.9233) is still worse than the unfiltered 10 km one "
+         "(0.9102). Where the gain is nominally positive the trade is bad "
+         "anyway — at 10 km, surrendering 39% of the field's fine-scale "
+         "spread buys 0.0048 °C that is not significant.")
+    para(doc,
+         "This is what §6 predicts: under a pixel loss the loss-optimal "
+         "amplitude at a scale is its coherence, so the model already shrinks "
+         "what it cannot predict and little is left for a filter to remove. "
+         "The deterministic model is near its own efficient frontier.")
+    callout(doc, "What this rules out, and what stays open.",
+            "The penalty is not excess amplitude, because removing amplitude "
+            "does not remove it — it is a PLACEMENT problem, and no filter "
+            "fixes placement. One candidate was measured and is insufficient "
+            "alone: truth's fine-scale sd grows 0.0384 → 0.1240 → 0.1462 "
+            "while its total sd stays flat near 8.05, but a quadrature "
+            "estimate of that effect accounts for only ~0.002 °C of the "
+            "0.0196 °C observed. The mechanism is recorded as OPEN. The next "
+            "diagnostic is a scale-resolved decomposition of the station "
+            "error.")
+
+    doc.add_heading("9.6 Operational conclusion", level=2)
     figure(doc, PROP / "P1_resolution_decision.png",
            "The resolution decision, summarised: what each step of refinement "
            "buys in structure against what it costs in point accuracy.",
@@ -1007,8 +1048,104 @@ def sec_synthesis(doc):
     ])
 
 
+def sec_loro(doc):
+    doc.add_heading("13. Leave-one-region-out: is any of this about Austin?",
+                    level=1)
+    para(doc,
+         "Every trained model above holds out the same Austin box, so every "
+         "structural claim is potentially a claim about Austin. The same "
+         "architecture was retrained with the holdout moved to three "
+         "contrasting regions — the roughest and highest ground, the flattest "
+         "and only coastal ground, and moderate plains — two seeds each. No "
+         "store rebuild was needed: the holdout is applied from the data "
+         "config at train and evaluation time.")
+    table(doc,
+          ["Region", "Cells", "Static r", "Day-varying r", "Amp<60",
+           "Coh<60", "Truth fine sd"],
+          [["austin", "1295", "0.911", "**0.236", "0.746", "0.696", "0.1240"],
+           ["west", "1443", "0.963", "**0.319", "0.826", "0.673", "0.1338"],
+           ["coast", "791", "0.962", "**0.268", "0.973", "0.946", "0.1682"],
+           ["north", "1174", "0.873", "**0.314", "0.675", "0.561", "0.1336"]],
+          caption="Structural measures by holdout region.")
+    table(doc,
+          ["Region", "Offset %", "Static %", "Remainder %", "Raw RMSE",
+           "Oracle", "Corrected", "Recovery"],
+          [["austin", "50.1", "2.7", "47.2", "0.9647", "0.6687", "0.7107",
+            "**85.8%"],
+           ["west", "44.8", "3.5", "51.6", "1.1000", "0.8166", "0.8857",
+            "75.6%"],
+           ["coast", "47.9", "6.5", "45.6", "0.8862", "0.6292", "0.7020",
+            "71.7%"],
+           ["north", "54.9", "2.2", "42.8", "1.0867", "0.7163", "0.8211",
+            "71.7%"]],
+          caption="Error budget and offset-correction recovery by region. "
+                  "RMSE columns are NOT comparable between rows — each region "
+                  "is a different set of cells with its own difficulty. The "
+                  "ratios are what transfers.")
+
+    doc.add_heading("13.1 What reproduces", level=2)
+    bullets(doc, [
+        ("The central constraint.", "Day-varying correlation is 0.236–0.319 "
+         "across all four regions. The near-unpredictability of the "
+         "day-varying half is a property of the problem, not of Austin, and "
+         "every null in §7 rests on it."),
+        ("Terrain-locked reproduction.", "Static-pattern r is 0.873–0.963 "
+         "everywhere, so the model exploits terrain in general rather than "
+         "Hill Country terrain in particular."),
+        ("The error budget's shape.", "The uniform-offset share is 44.8–54.9% "
+         "in all four regions, consistent with a product-to-product bias. The "
+         "static share tracks how much fixed structure a box contains — 6.5% "
+         "at the coast against 2.2–3.5% inland — exactly as §5 predicts."),
+    ])
+
+    doc.add_heading("13.2 What does not transfer cleanly", level=2)
+    para(doc,
+         "Offset-correction recovery is 85.8% over Austin and 71.7–75.6% "
+         "elsewhere. It still works everywhere and remains the largest "
+         "practical result in this report, but the headline figure is the "
+         "best case rather than the typical one, and should be quoted as a "
+         "range.")
+
+    doc.add_heading("13.3 A caution the coast region makes concrete", level=2)
+    para(doc,
+         "Coast has the best amplitude (0.973) and coherence (0.946) of any "
+         "region and day-varying skill no better than anywhere (0.268). Both "
+         "are true because its fine-scale variance is dominated by the STATIC "
+         "land–sea gradient, which the model reproduces at r = 0.962, so the "
+         "spectral measures — which see the total field — look excellent "
+         "while the day-varying half is as badly placed as elsewhere.")
+    callout(doc, "Coherence alone can look excellent while placement is "
+                 "unchanged.",
+            "Where a region's fine structure is dominated by a fixed "
+            "boundary, spectral agreement is mostly a statement about the "
+            "boundary. This reinforces §12 rather than qualifying it, and it "
+            "is an argument for reporting the static/day-varying split "
+            "alongside amplitude and coherence.")
+
+    doc.add_heading("13.4 A measurement note, because this nearly became a "
+                    "false finding", level=2)
+    para(doc,
+         "The first run reported Austin's day-varying r as 0.47 and appeared "
+         "to contradict the ≈0.30 already recorded. It did not — three "
+         "different statistics were in play:")
+    table(doc,
+          ["Statistic", "Austin"],
+          [["Per-cell correlation over time, averaged over cells (canonical)",
+            "**0.236"],
+           ["Pooled over all (day, cell) pairs", "0.47"],
+           ["Per-day spatial correlation, averaged over days", "0.42"]],
+          caption="Three statistics, three numbers, one question each.")
+    para(doc,
+         "Pooling includes between-cell variance and inflates the result. "
+         "Only the per-cell-over-time measure answers the question the "
+         "interaction ceiling asks — can the model track day-to-day variation "
+         "at a place — and only it is comparable with the recorded figures. "
+         "Seed count was eliminated first (1/2/3 seeds give 0.468/0.472/0.473 "
+         "pooled), which left the definition as the suspect.")
+
+
 def sec_limits(doc):
-    doc.add_heading("13. Limitations", level=1)
+    doc.add_heading("14. Limitations", level=1)
     para(doc,
          "These are specific, and several of them bound claims made above.")
     bullets(doc, [
@@ -1029,9 +1166,15 @@ def sec_limits(doc):
          "admits a moderate terrain effect. Against elevation it is "
          "tighter, r = +0.018 [−0.203, +0.254]. The claim is 'no detectable "
          "dependence'; ruling out more needs more sites or more years."),
-        ("Model-level leave-one-region-out is not run.", "The offset "
-         "estimator is validated across five regions, but every trained model "
-         "uses the same held-out region."),
+        ("Leave-one-region-out is now run, at 10 km only.", "Three "
+         "alternative holdouts, two seeds each (§13). The resolution sweep of "
+         "§9 has NOT been repeated off Austin, so the refinement penalty is "
+         "still a single-region result."),
+        ("All three alternative boxes touch a domain edge.", "Austin is "
+         "interior. Unavoidable at this box size in a 93×100 domain, and it "
+         "may bias the spectral measures slightly."),
+        ("The offset correction's headline is the best case.", "Recovery is "
+         "85.8% over Austin against 71.7–75.6% in the other three regions."),
         ("The offset correction needs same-day target values nearby.",
          "Valid for spatial extension and gap-filling; not for downscaling "
          "where no target exists anywhere."),
@@ -1053,15 +1196,20 @@ def sec_limits(doc):
 
 
 def sec_repro(doc):
-    doc.add_heading("14. Reproducibility, and defects worth recording",
+    doc.add_heading("15. Reproducibility, and defects worth recording",
                     level=1)
-    doc.add_heading("14.1 Where things live", level=2)
+    doc.add_heading("15.1 Where things live", level=2)
     table(doc,
           ["Artefact", "Location"],
           [["Resolution sweep", "scripts/resolution_skill.py → "
             "outputs/resolution/"],
            ["Target vs stations per grid", "scripts/truth_at_stations.py → "
             "outputs/resolution/truth_at_stations.json"],
+           ["Low-pass sweep", "scripts/lowpass_increment.py → "
+            "outputs/resolution/lowpass_increment.json"],
+           ["Leave-one-region-out", "configs/data_sc_aorc_{west,coast,north}"
+            ".yaml, slurm/vista_loro.sh, scripts/loro_report.py → "
+            "outputs/loro/"],
            ["Second variable", "scripts/solar_skill.py, "
             "scripts/terrain_ceiling.py → outputs/solar/"],
            ["Diffusion", "models/diffusion.py, scripts/train_diffusion.py, "
@@ -1077,7 +1225,7 @@ def sec_repro(doc):
            ["This document", "scripts/make_report_docx.py"]],
           caption="Code map for the results in this report.")
 
-    doc.add_heading("14.2 Defects that would have corrupted a result", level=2)
+    doc.add_heading("15.2 Defects that would have corrupted a result", level=2)
     para(doc,
          "These are recorded because each was SILENT — none crashed, and "
          "several produced plausible numbers. They are the strongest "
@@ -1145,6 +1293,7 @@ def main():
     sec_solar(doc)
     sec_baselines(doc)
     sec_synthesis(doc)
+    sec_loro(doc)
     sec_limits(doc)
     sec_repro(doc)
     doc.save(OUT)
