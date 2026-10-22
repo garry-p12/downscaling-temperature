@@ -1,0 +1,23 @@
+# Leave-one-region-out: the same store and the same model, held out over a
+# DIFFERENT region.
+#
+# North Texas plains — moderate relief, no coast
+#
+# Every result in this project uses one holdout box (Austin). That makes every
+# claim potentially a claim about Austin. Nothing about the store depends on
+# the holdout — it is applied at train time by training/dataset.py and at
+# evaluation time by evaluation/fields.Store, both from this config — so a
+# region swap needs no rebuild, only a different holdout block.
+#
+# Usage:
+#   DOWNSCALE_CONFIG_data=configs/data_sc_aorc_north.yaml \
+#       python -m training.train --arch deepsd --run-name loro_north_s1337
+extends: data_sc_aorc
+
+holdout:
+  name: north
+  lon_min: -99.4
+  lon_max: -97.8
+  lat_min: 33.0
+  lat_max: 34.3
+  buffer_deg: 1.0
