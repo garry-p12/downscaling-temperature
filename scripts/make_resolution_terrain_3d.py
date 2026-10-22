@@ -87,11 +87,30 @@ def main():
         return float(np.corrcoef(a[m], b[m])[0, 1]) if m.sum() > 2 else np.nan
     r_rough, r_elev = corr(d, rough), corr(d, elev)
     worse = int((d > 0).sum())
+
+    # A correlation near zero over 44 sites is not evidence of independence
+    # without an interval: the honest claim is "no detectable dependence", and
+    # the width of that interval is what makes it quotable. Resampled over
+    # stations, which is the unit that varies.
+    rng = np.random.default_rng(23)
+    def boot(x, y, n=5000):
+        idx = np.arange(len(x))
+        bs = [corr(x[i], y[i]) for i in
+              (rng.choice(idx, len(idx)) for _ in range(n))]
+        bs = np.array([b for b in bs if np.isfinite(b)])
+        return np.percentile(bs, 2.5), np.percentile(bs, 97.5)
+    ci_rough, ci_elev = boot(d, rough), boot(d, elev)
     print(f"\n5 km minus 10 km station RMSE (degC)")
     print(f"  mean               {d.mean():+.4f}")
     print(f"  stations worse     {worse}/{len(d)}")
-    print(f"  vs elev_std        r = {r_rough:+.3f}")
-    print(f"  vs elevation       r = {r_elev:+.3f}")
+    print(f"  vs elev_std        r = {r_rough:+.3f}  "
+          f"95% CI [{ci_rough[0]:+.3f}, {ci_rough[1]:+.3f}]")
+    print(f"  vs elevation       r = {r_elev:+.3f}  "
+          f"95% CI [{ci_elev[0]:+.3f}, {ci_elev[1]:+.3f}]")
+    span = max(abs(ci_rough[0]), abs(ci_rough[1]))
+    print(f"  -> the interval admits |r| up to {span:.2f}, so this is "
+          f"'no DETECTABLE\n     terrain dependence', not 'proven "
+          f"independent'.")
 
     Z = dem[i0:i1, j0:j1]
     ny, nx = Z.shape
@@ -160,8 +179,8 @@ def main():
                    fontsize=6.8)
     ax2.set_ylabel("5 km $-$ 10 km RMSE (°C)", fontsize=6.8)
     ax2.tick_params(labelsize=6.4)
-    ax2.set_title(f"r = {r_rough:+.2f} against relief,  "
-                  f"{r_elev:+.2f} against elevation", fontsize=6.6, pad=3)
+    ax2.set_title(f"r = {r_rough:+.2f} [{ci_rough[0]:+.2f}, "
+                  f"{ci_rough[1]:+.2f}] against relief", fontsize=6.6, pad=3)
     ps.panel(ax2, "b", dx=-0.20)
 
     ps.save(fig, OUT, "P6_resolution_penalty_terrain")
