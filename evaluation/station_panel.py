@@ -86,7 +86,11 @@ def fetch(usaf: str, wban: str, year: int) -> pd.Series | None:
 ISD_HISTORY = ("https://www.ncei.noaa.gov/pub/data/noaa/isd-history.csv")
 
 
-def panel_path(store=None, res_m: float | None = None) -> Path:
+DEFAULT_REGION = "austin"
+
+
+def panel_path(store=None, res_m: float | None = None,
+               region: str | None = None) -> Path:
     """Where this grid's panel lives.
 
     One file per resolution, never one file reused. `row`/`col` are grid
@@ -96,13 +100,24 @@ def panel_path(store=None, res_m: float | None = None) -> Path:
 
     `res_m` answers the same question without opening a store, which lets a
     caller comparing several grids read their panels before deciding which
-    stations all of them share.
+    stations all of them share. `region` names the holdout when it is not the
+    default one; taken from the store's config when a store is passed.
     """
     if res_m is None:
         res_m = 10000.0 if store is None else store.res_m
-    if abs(res_m - 10000.0) < 1.0:
+    if region is None and store is not None:
+        region = (store.cfg.get("holdout") or {}).get("name")
+    # A panel's CONTENTS depend on the holdout box, not only on the grid: it
+    # keeps the stations inside that box. Two regions at the same resolution
+    # are different panels and must not share a filename, or whichever job ran
+    # last silently wins. The default region keeps the historical names so
+    # every existing panel and every published number stays reachable.
+    tag = "" if region in (None, DEFAULT_REGION) else f"_{region}"
+    if abs(res_m - 10000.0) < 1.0 and not tag:
         return PANEL                       # the original 10 km panel, unmoved
-    return PANEL.with_name(f"station_panel_{res_m / 1000.0:g}km.json")
+    if abs(res_m - 10000.0) < 1.0:
+        return PANEL.with_name(f"station_panel{tag}.json")
+    return PANEL.with_name(f"station_panel_{res_m / 1000.0:g}km{tag}.json")
 
 
 def load_panel(store=None) -> list[dict]:
@@ -125,8 +140,12 @@ def load_panel(store=None) -> list[dict]:
     else:
         meta, rows = {"res_m": 10000, "shape": [93, 100]}, doc
     if store is not None:
-        want = {"res_m": store.res_m, "shape": list(store.shape)}
-        got = {"res_m": float(meta["res_m"]), "shape": list(meta["shape"])}
+        # The region is checked too: a panel built for another holdout is on
+        # the right grid and still lists the wrong stations.
+        want = {"res_m": store.res_m, "shape": list(store.shape),
+                "region": (store.cfg.get("holdout") or {}).get("name")}
+        got = {"res_m": float(meta["res_m"]), "shape": list(meta["shape"]),
+               "region": meta.get("region", DEFAULT_REGION)}
         if want != got:
             raise SystemExit(
                 f"{path} was built for {got} but the store is {want}. "
@@ -185,6 +204,7 @@ def build_panel(store, out: Path | None = None) -> list[dict]:
     rows.sort(key=lambda d: d["key"])
     out.write_text(json.dumps(
         {"grid": {"res_m": store.res_m, "shape": list(store.shape),
+                  "region": (store.cfg.get("holdout") or {}).get("name"),
                   "crs": store.cfg["grid"]["target_crs"],
                   "box": list(store.box)},
          "stations": rows}, indent=1))
@@ -335,6 +355,6 @@ if __name__ == "__main__":
                 f"--config describes a {st.LAT.shape[0]}x{st.LAT.shape[1]} grid "
                 f"but {a.store} is {st.shape[0]}x{st.shape[1]}. Pass the config "
                 f"this store was built with.")
-        build_panel(st, a.panel_out)
+        build_panel(st, a.panel_out or panel_path(st))
     else:
         main(a.years, a.models, a.fetch, a.out, a.device, a.store)
