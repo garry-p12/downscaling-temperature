@@ -47,8 +47,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO))
 os.environ.setdefault("DOWNSCALE_MAX_WORKERS", "4")
 
-from evaluation.fields import (Store, decompose, highpass,        # noqa: E402
-                               predict_all)
+from evaluation.fields import (Store, cellwise_corr,              # noqa: E402
+                               decompose, highpass, predict_all)
 from evaluation.offset_correction import (ridge_fit_predict,      # noqa: E402
                                           subregion_means)
 from evaluation.spectral import radial_spectrum                   # noqa: E402
@@ -120,7 +120,18 @@ def one(tag, cfg, prefix):
     m[:, :rim] = False; m[:, -rim:] = False
     hT, hP = highpass(T, sig), highpass(det_te, sig)
     static_r = corr(hT.mean(0)[m], hP.mean(0)[m])
-    day_r = corr((hT - hT.mean(0))[:, m], (hP - hP.mean(0))[:, m])
+    # Per CELL over time, then averaged over cells - the statistic the rest of
+    # this project uses (scripts/tmin_model_skill.py), and the one that asks
+    # the question the interaction ceiling asks: can the model track the
+    # day-to-day variation AT A PLACE.
+    #
+    # Not a pooled correlation over all (day, cell) pairs. Pooling includes
+    # between-cell variance and reads 0.47 over Austin where this reads 0.30;
+    # a per-day spatial correlation averaged over days reads 0.42. Three
+    # different numbers for three different questions, and only this one is
+    # comparable with the figures already in the record.
+    day_r = float(np.nanmean(
+        cellwise_corr(hP - hP.mean(0), hT - hT.mean(0), m)[m]))
     sd_ratio = float(hP.std(0)[m].mean() / hT.std(0)[m].mean())
 
     crop = lambda G: (G[:, i0:i1, j0:j1]
