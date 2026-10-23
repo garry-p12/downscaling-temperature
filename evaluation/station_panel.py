@@ -47,8 +47,15 @@ if os.environ.get("DOWNSCALE_MAX_WORKERS"):
     zarr.config.set({"threading.max_workers": int(os.environ["DOWNSCALE_MAX_WORKERS"])})
     dask.config.set(scheduler="synchronous")
 
-ISD_URL = ("https://www.ncei.noaa.gov/pub/data/noaa/isd-lite/"
+# NCEI migrated ISD to AWS S3. The old
+# www.ncei.noaa.gov/pub/data/noaa/isd-lite/{year}/... path now 302s to an S3
+# "explorer" HTML page and still answers 200, so a naive download succeeds and
+# writes 32 KB of HTML into the cache under a .gz name. That poisoned 99 files
+# here before it was noticed, and it is silent: the next run sees the file
+# exists, skips the download, fails to parse it, and returns None.
+ISD_URL = ("https://noaa-isd-pds.s3.amazonaws.com/isd-lite/data/"
            "{year}/{usaf}-{wban}-{year}.gz")
+GZIP_MAGIC = b"\x1f\x8b"
 PANEL = REPO / "evaluation" / "station_panel.json"
 CACHE = REPO / "data_store_sc" / "raw" / "isd"
 MIN_HOURS = 20          # a day needs this many hourly obs to count as a daily mean
@@ -59,11 +66,24 @@ def fetch(usaf: str, wban: str, year: int) -> pd.Series | None:
     CACHE.mkdir(parents=True, exist_ok=True)
     dest = CACHE / f"{usaf}-{wban}-{year}.gz"
     if not dest.exists():
+        # Download to a temp file, CHECK IT IS ACTUALLY GZIP, then rename.
+        # urlretrieve straight to `dest` caches whatever the server sent,
+        # including an HTML error page served with status 200, and a poisoned
+        # cache entry is permanent because existence is the only guard.
+        tmp = dest.with_suffix(f".{os.getpid()}.part")
         try:
             urllib.request.urlretrieve(
-                ISD_URL.format(year=year, usaf=usaf, wban=wban), dest)
+                ISD_URL.format(year=year, usaf=usaf, wban=wban), tmp)
+            with open(tmp, "rb") as fh:
+                if fh.read(2) != GZIP_MAGIC:
+                    raise ValueError(
+                        f"{usaf}-{wban}-{year}: server returned "
+                        f"{tmp.stat().st_size} bytes that are not gzip")
+            os.replace(tmp, dest)
         except Exception:
             return None
+        finally:
+            tmp.unlink(missing_ok=True)
     try:
         with gzip.open(dest, "rt") as fh:
             df = pd.read_fwf(fh, header=None,
