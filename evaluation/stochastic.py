@@ -28,8 +28,15 @@ WHAT IT CANNOT DO
 WHY THE NOISE IS BUILT FROM SMOOTHED WHITE NOISE
     Filtering white noise through the same difference-of-Gaussians bands used
     to measure the deficit guarantees the generated field has the intended
-    per-band amplitude, with no FFT, no periodicity assumption and no edge
-    leakage on a limited-area domain.
+    per-band amplitude, with no FFT and no periodicity assumption.
+
+    Edge leakage is NOT free, though this docstring once claimed it was. A
+    Gaussian filter's boundary mode replicates the edge and so preserves far
+    more variance at the rim than in the interior; normalising the result by
+    its global standard deviation then deflates the interior. The band
+    sigmas are 0.37-3.0 cells and are unaffected at any sensible distance
+    from the boundary, but the coarse term's sigma is the band EDGE in cells
+    - 16 at 10 km - and it was badly affected. See `sample_error`.
 """
 from __future__ import annotations
 
@@ -98,10 +105,26 @@ def sample_error(shape, model: dict, dx_km: float, rng,
         # look like one.
         from scipy.ndimage import gaussian_filter
         sig = max(1.0, edges[-1] / dx_km)
-        white = rng.standard_normal(shape).astype("float32")
-        c = np.empty_like(white)
-        for k in range(shape[0]):
-            c[k] = gaussian_filter(white[k], sig, mode="nearest")
+        # Synthesise on a padded grid and crop the interior. Every edge mode
+        # gaussian_filter offers replicates or reflects the boundary, which
+        # leaves the rim far more correlated - and so far higher in variance -
+        # than the interior: at sig = 16 cells on the 93x100 grid the corner
+        # carried 14x the centre's standard deviation, on pure noise with no
+        # data involved. Normalising by the GLOBAL std then divided the whole
+        # field by that hot rim and deflated the interior, which is exactly
+        # where the holdout the error model was FITTED on sits - the coarse
+        # term realised 0.30x its declared sd there and, carrying 80% of the
+        # noise variance, left the whole ensemble 1.7x under-dispersed.
+        # Padding by 3 sigma puts the boundary beyond the kernel's reach, so
+        # the cropped field is stationary and the global normalisation is also
+        # the local one. Drawn per day to keep the padded array off the heap.
+        pad = int(np.ceil(3.0 * sig))
+        T, H, W = shape
+        c = np.empty((T, H, W), dtype="float32")
+        for k in range(T):
+            w = rng.standard_normal((H + 2 * pad, W + 2 * pad)).astype("float32")
+            c[k] = gaussian_filter(w, sig, mode="nearest")[pad:pad + H,
+                                                           pad:pad + W]
         sd = float(c.std())
         if sd > 0:
             out = out + (model["coarse_sd"] / sd) * c
