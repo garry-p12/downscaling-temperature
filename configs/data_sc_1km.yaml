@@ -8,13 +8,15 @@
 # field minus the coarser field upsampled back (scripts/subgrid_information.py):
 #
 #   octave                            sd      static   day-varying
-#   1 km detail below  5 km        0.1540    0.1181      0.0988
-#   5 km detail below 10 km        0.1455    0.1019      0.1038
-#   10 km detail below 25 km       0.2015    0.1380      0.1469
+#   1 km detail below  5 km        0.1471    0.1047      0.1033
+#   5 km detail below 10 km        0.1413    0.0915      0.1076
+#   10 km detail below 25 km       0.1973    0.1252      0.1525
+#   (all five years, 1826 days)
 #
 # The octaves are FLAT. There is no cliff below 10 km and no jackpot - each
 # carries about 0.15 degC. The day-varying half is the half a model captures
-# at only r ~ 0.30, so the realistically capturable prize here is ~0.03 degC,
+# at only r ~ 0.30, so the realistically capturable prize here is ~0.03 degC
+# (0.1033 x 0.30),
 # which is the same order as the MEASURED refinement penalty from 10 to 5 km
 # (+0.0199 degC [+0.0103, +0.0298]). Station RMSE has already moved the wrong
 # way three times: 0.8993 -> 0.9120 -> 0.9318 at 25/10/5 km.

@@ -23,6 +23,9 @@ Two honest caveats, both stated rather than engineered around:
     source cells per target cell), so the finest octave reported here is
     close to AORC's own pixel noise and should be read as an upper bound
     with the least headroom of any row.
+  - Every available year is used. Run against 2023 alone the finest two
+    octaves came out 0.1540 and 0.1455; a single year is enough to get the
+    shape right but not the decimal.
 
 Usage:
     python scripts/subgrid_information.py
@@ -44,7 +47,7 @@ os.environ.setdefault("DOWNSCALE_MAX_WORKERS", "4")
 from evaluation.fields import Store                              # noqa: E402
 
 STORE = "data_store_sc/aorc/dataset.zarr"
-RAW = "data_store_sc/raw/aorc/aorc_southcentral_2023_daily.zarr"
+RAW_GLOB = "data_store_sc/raw/aorc/aorc_*_[0-9][0-9][0-9][0-9]_daily.zarr"
 OUT = REPO / "outputs" / "subgrid_information.json"
 TARGETS_KM = (1.0, 5.0, 10.0, 25.0)
 
@@ -72,14 +75,17 @@ def main():
     lon1 = float(np.nanmax(st.LON[i0:i1, j0:j1]))
     print("  Austin box  %.2f-%.2f N  %.2f-%.2f E" % (lat0, lat1, lon0, lon1))
 
-    f = REPO / RAW
-    if not f.exists():
-        cand = sorted(glob.glob(str(REPO / "data_store_sc/raw/aorc/*_daily.zarr")))
-        if not cand:
-            print("  no raw AORC locally; this needs the native-resolution file")
-            return
-        f = Path(cand[-1])
-    ds = xr.open_zarr(f)
+    # EVERY year available, not one. The four-digit year must sit immediately
+    # before the tag or the glob also sweeps in the _dswrf_ radiation stores.
+    files = sorted(glob.glob(str(REPO / RAW_GLOB)))
+    if not files:
+        print("  no raw AORC here; this needs the native-resolution daily means")
+        return
+    ds = (xr.open_mfdataset(files, engine="zarr", combine="by_coords")
+          if len(files) > 1 else xr.open_zarr(files[0]))
+    f = Path(files[-1])
+    print("  %d year store(s): %s" % (len(files),
+                                      ", ".join(Path(x).name[-20:-11] for x in files)))
     var = [v for v in ds.data_vars][0]
     lat = ds["lat"].values
     lon = ds["lon"].values
@@ -109,28 +115,57 @@ def main():
         print("  %5.1f km  blocks %dx%d  ->  %d x %d"
               % (t, fy, fx, *c.shape[-2:]))
 
+    # Block-wise over time. Holding the native field, its coarsened copy, the
+    # upsampled version and the difference at once is four full-record arrays
+    # - 1.26 GB each over five years - and it failed to allocate on a shared
+    # login node. Only three accumulators are actually needed: the running
+    # sum and sum of squares for the overall sd, and the per-cell time sum for
+    # the static part. None of them depends on holding the record.
     rows = []
+    TBLK = 256
     for k in range(len(levels) - 1):
         fine, coarse = levels[k], levels[k + 1]
         ry = coarse["fy"] // fine["fy"]
         rx = coarse["fx"] // fine["fx"]
-        # Re-derive the coarse field FROM the fine one so the two are exactly
-        # nested; block factors that do not divide evenly would otherwise
-        # make the difference a resampling artefact rather than a detail band.
-        cf = block_mean(fine["field"], ry, rx)
-        back = upsample(cf, ry, rx)
-        g = fine["field"][..., :back.shape[-2], :back.shape[-1]]
-        detail = g - back
-        sd = float(np.nanstd(detail))
+        F = fine["field"]
+        T = F.shape[0]
+        tot = tot2 = n = 0.0
+        csum = None
+        ccnt = None
+        for s0 in range(0, T, TBLK):
+            # Re-derive the coarse field FROM the fine one so the two are
+            # exactly nested; block factors that do not divide evenly would
+            # otherwise make the difference a resampling artefact rather than
+            # a detail band.
+            blk = F[s0:s0 + TBLK]
+            back = upsample(block_mean(blk, ry, rx), ry, rx)
+            g = blk[..., :back.shape[-2], :back.shape[-1]]
+            d = g - back
+            fin = np.isfinite(d)
+            tot += float(np.nansum(d))
+            tot2 += float(np.nansum(d * d))
+            n += float(fin.sum())
+            if csum is None:
+                csum = np.zeros(d.shape[1:], dtype="float64")
+                ccnt = np.zeros(d.shape[1:], dtype="int64")
+            csum += np.nansum(np.where(fin, d, 0.0), axis=0)
+            ccnt += fin.sum(axis=0)
+            del blk, back, g, d, fin
+        mean = tot / n
+        sd = float(np.sqrt(max(tot2 / n - mean * mean, 0.0)))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            per_cell = np.where(ccnt > 0, csum / np.maximum(ccnt, 1), np.nan)
         # Static vs day-varying, the split this project always makes: how much
         # of the detail is the same every day (terrain) and how much moves?
-        stat = float(np.nanstd(np.nanmean(detail, axis=0)))
+        stat = float(np.nanstd(per_cell))
         rows.append({
             "octave": "%g km detail below %g km" % (fine["km"], coarse["km"]),
             "fine_km": fine["km"], "coarse_km": coarse["km"],
+            "days": int(T),
             "sd_degC": sd, "static_sd_degC": stat,
             "day_varying_sd_degC": float(np.sqrt(max(sd ** 2 - stat ** 2, 0.0))),
         })
+        del csum, ccnt, per_cell
 
     OUT.write_text(json.dumps(rows, indent=1))
     print()
