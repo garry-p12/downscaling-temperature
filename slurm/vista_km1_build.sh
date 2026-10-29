@@ -5,31 +5,30 @@
 #SBATCH -p gh
 #SBATCH -N 1
 #SBATCH -n 1
-#SBATCH -t 04:00:00
+#SBATCH -t 03:00:00
 #SBATCH -A ATM23014
 #
-# Build the 1 km South-Central store.
+# Build the 1 km South-Central store. Submit with
+# --dependency=afterok:<vista_gate10.sh job> so a builder that cannot
+# reproduce the 10 km store never produces a 1 km one.
 #
 # See configs/data_sc_1km.yaml for why this is expected to make station skill
-# WORSE, not better. The octaves below 25 km are flat at ~0.15 degC each, the
-# day-varying half is captured at r ~ 0.30, and station RMSE has already moved
-# the wrong way three times: 0.8993 -> 0.9120 -> 0.9318 at 25/10/5 km. The
-# result worth having here is a fourth point on that line.
+# WORSE, not better: the octaves below 25 km are flat at ~0.14-0.20 degC over
+# five years, the day-varying half is captured at r ~ 0.30, and station RMSE
+# has already moved the wrong way three times (0.8993 -> 0.9120 -> 0.9318).
+# The result worth having is a fourth point on that line.
 #
-# --stream IS NOT OPTIONAL. The grid is 919 x 999 = 918,081 cells, so
-# assemble()'s np.stack of (T, C, y, x) is 140.8 GB with a second copy live
-# during the stack. assemble_streaming writes in time blocks instead; the
-# resident cost is then the one dynamic channel plus the truth, ~13 GB, and a
-# 32-day block is 2.47 GB.
+# --stream IS NOT OPTIONAL. 919 x 999 = 918,081 cells, so assemble()'s
+# np.stack of (T, C, y, x) is 140.8 GB with a second copy live during it.
+# assemble_streaming writes in time blocks; resident cost is the one dynamic
+# channel plus the truth, ~13 GB, and a 32-day block is 2.47 GB.
 #
-# A compute node, and not only because of the stack: load_truth regrids 1826
-# days of AORC onto 918k cells, load_statics reads the full 90 m DEM, and
-# doy_climatology's np.apply_along_axis iterates 918,081 columns in Python.
+# NOT A LOGIN NODE: ulimit -v is 8 GB per process there, and the AORC field
+# alone is 8.4 GB. Nothing about free memory changes that.
 set -uo pipefail
 cd "${WORK}/downscaling"
 mkdir -p logs data_store_sc/km1
-echo "=== node $(hostname)  $(date)"
-free -g | head -2
+echo "=== node $(hostname)  $(date)"; free -g | head -2
 export PYTHON="${WORK}/miniforge3/envs/dsc/bin/python"
 export DOWNSCALE_CONFIG_data=configs/data_sc_1km.yaml
 export DOWNSCALE_MAX_WORKERS=8
@@ -40,8 +39,7 @@ echo "=== build"
 $PYTHON -m data.build_dataset --stream --time-chunk 32
 echo "   build exit $?"
 
-echo "=== validate (validity, not existence - a corrupt ix_aorc store once"
-echo "    reported 'already built' from a bare [ -d ] test)"
+echo "=== validate (validity, not existence)"
 $PYTHON -m data.check_store data_store_sc/km1/dataset.zarr --channels 21 --days 1826
 echo "   check exit $?"
 du -sh data_store_sc/km1
