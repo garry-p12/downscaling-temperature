@@ -126,9 +126,30 @@ def test_streamed_normaliser_matches(tmp_path, pieces):
 
 
 def test_streaming_keeps_the_configured_time_chunking(tmp_path, pieces):
-    """Chunking is load-bearing: the 5 km and 1 km configs set time: 1
-    because training reads with shuffle=True and decompresses a whole chunk
-    per sample. Appending must not silently re-chunk to the block size."""
-    cfg = pieces[0]
-    _, B, _, b = _build_both(tmp_path, pieces, 7)
-    assert B["input"].encoding["chunks"][0] == cfg["dataset"]["chunks"]["time"]
+    """Chunking is load-bearing and version-fragile.
+
+    The 5 km and 1 km configs set time: 1 because training reads with
+    shuffle=True and decompresses a whole chunk per sample, so an append that
+    silently re-chunks changes read amplification by 32x. It is compared
+    against the STACKED store rather than against the config, because that is
+    the layout every shipped store actually has.
+
+    This went wrong in exactly the way a weak assertion allows: passing
+    `encoding` alone was honoured by zarr 3.2.1 on the laptop and ignored by
+    zarr 3.1.6 on Vista, which wrote one-day chunks. The old version of this
+    test checked only element [0] against the config and ran only where the
+    behaviour happened to be right.
+    """
+    A, B, _, _ = _build_both(tmp_path, pieces, 7)
+    assert A["input"].encoding["chunks"] == B["input"].encoding["chunks"]
+    assert A["target"].encoding["chunks"] == B["target"].encoding["chunks"]
+    assert B["input"].encoding["chunks"][0] == pieces[0]["dataset"]["chunks"]["time"]
+
+
+def test_blocks_are_rounded_to_whole_chunks(tmp_path, pieces):
+    """A block that is not a multiple of the chunk makes every append start
+    mid-chunk, so each one read-modify-writes a partial chunk. The block size
+    is rounded down to a multiple; the data must be unaffected either way."""
+    A, B, _, _ = _build_both(tmp_path / "ragged", pieces, 7)   # 7 vs chunk 4
+    np.testing.assert_array_equal(A["input"].values, B["input"].values)
+    assert A["input"].encoding["chunks"] == B["input"].encoding["chunks"]

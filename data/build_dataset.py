@@ -814,6 +814,11 @@ def check_no_dead_channels(ds: xr.Dataset) -> None:
             f"Fix the source or drop the channel from dataset.input_channels.")
 
 
+def _zarr_version() -> str:
+    import zarr
+    return getattr(zarr, "__version__", "?")
+
+
 def assemble_streaming(coarse: xr.Dataset, truth: xr.Dataset,
                        statics: xr.Dataset, cfg, tgrid: TargetGrid,
                        out_zarr: str, chunks: dict,
@@ -897,6 +902,10 @@ def assemble_streaming(coarse: xr.Dataset, truth: xr.Dataset,
 
     out = Path(out_zarr)
     tstep = int(chunks.get("time", 32))
+    # Blocks must be a whole number of zarr chunks, or an append starts
+    # mid-chunk and every later write has to read-modify-write a partial
+    # chunk. Rounding down to a multiple keeps every append chunk-aligned.
+    time_chunk = max(tstep, (int(time_chunk) // tstep) * tstep)
     first = True
     for s in range(0, T, time_chunk):
         e = min(s + time_chunk, T)
@@ -934,6 +943,7 @@ def assemble_streaming(coarse: xr.Dataset, truth: xr.Dataset,
                            tgrid, clim_vars if first else None)
         for v in ds_c.variables:
             ds_c[v].encoding = {}
+        ds_c = ds_c.chunk({"time": tstep})
         if first:
             # Spatial chunking is OPTIONAL and defaults to the full extent, so
             # every existing store keeps the layout it was built with. It
@@ -948,8 +958,23 @@ def assemble_streaming(coarse: xr.Dataset, truth: xr.Dataset,
             cx = int(chunks.get("x", nx)) or nx
             enc = {"input": {"chunks": (tstep, len(in_names), cy, cx)},
                    "target": {"chunks": (tstep, len(tg_names), cy, cx)}}
+            # BOTH mechanisms, because neither is reliable on its own across
+            # versions. `write()` sets the layout by dask-chunking the dataset
+            # and that is what produced the shipped stores, so it is matched
+            # here; `encoding` is passed as well because it is the explicit
+            # request. zarr 3.1.6 (Vista) ignored encoding alone and wrote
+            # one-day chunks where zarr 3.2.1 (laptop) honoured it - a
+            # 32x difference in read amplification that no test caught,
+            # because the test only ran where it happened to work.
             ds_c.to_zarr(out, mode="w", consolidated=False, encoding=enc)
             first = False
+            got = xr.open_zarr(out)["input"].encoding.get("chunks")
+            if got is None or tuple(got) != tuple(enc["input"]["chunks"]):
+                raise RuntimeError(
+                    "zarr wrote chunks %s where %s was requested (zarr %s). "
+                    "The store would have the wrong read amplification, so "
+                    "this fails here rather than silently."
+                    % (got, enc["input"]["chunks"], _zarr_version()))
         else:
             ds_c.to_zarr(out, append_dim="time", consolidated=False)
         print(f"[stream] {e}/{T} days", flush=True)
