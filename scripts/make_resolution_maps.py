@@ -11,10 +11,17 @@ in - what it was given, what it produced, what it was aiming at, and where it
 missed.
 
 Reading the figure: the coarse column barely changes down the rows, because
-NASA POWER is ~55 km whatever grid you interpolate it onto. The truth column
-gains real detail. The question the project exists to answer is how much of
-that gained detail the model column reproduces, and the answer is visible as
-the model column staying smoother than the truth column at every row.
+NASA POWER is ~55 km whatever grid you interpolate it onto. Both the truth
+and the model columns gain real detail - the 5 km model emits fine structure
+that looks, by eye, much like the truth's.
+
+That is exactly the trap this project exists to document. The error column
+does not shrink, and holdout RMSE goes the WRONG way down the rows:
+0.6937 -> 0.7083 -> 0.7515. The texture is of the right character and in the
+wrong place, which is why amplitude and coherence are always reported as a
+pair and never combined into one "resolution" number. A reader shown only
+the model column would conclude the 5 km model is the best of the three. It
+is the worst.
 
 Usage:
     python scripts/make_resolution_maps.py [--day hottest] [--in DIR]
@@ -65,12 +72,47 @@ def main():
         return
     ps.use()
     day = a.day
-    dates = json.loads((d / "days.json").read_text())
-    print("  day %s = %s" % (day, dates.get(day, "?")))
+    # From the npz, not days.json: each export is self-describing, and
+    # days.json is written only after the last grid finishes, so requiring it
+    # makes a partial export unusable for no reason.
+    z0 = grids[0][1]
+    dates = dict(zip([str(x) for x in z0["day_names"]],
+                     [str(x) for x in z0["day_dates"]]))
+    if day not in dates:
+        print("  no day %r; have %s" % (day, sorted(dates)))
+        return
+    print("  day %s = %s" % (day, dates[day]))
 
     # One colour scale across every grid, or the rows cannot be compared.
-    lo = min(np.nanpercentile(z["truth_%s" % day][z["land"]], 1) for _, z in grids)
-    hi = max(np.nanpercentile(z["truth_%s" % day][z["land"]], 99) for _, z in grids)
+    # Taken over the CROP that is actually drawn: domain-wide percentiles
+    # include country the figure never shows and flatten the panel's range.
+    def crop_of(z):
+        dx = float(z["dx_km"]); i0, i1, j0, j1 = [int(v) for v in z["box"]]
+        pad = int(round(PAD_KM / dx))
+        return (slice(max(i0 - pad, 0), min(i1 + pad, z["land"].shape[0])),
+                slice(max(j0 - pad, 0), min(j1 + pad, z["land"].shape[1])))
+
+    def vals(z, k):
+        sl = crop_of(z)
+        return z[k][sl][z["land"][sl]]
+
+    # ANOMALY from the crop's own land mean, not absolute temperature. On a
+    # single August day the whole crop spans a couple of degrees, so an
+    # absolute scale renders every panel one flat colour and hides the only
+    # thing the figure is about - spatial structure. Removing the daily
+    # offset is also what the spectrum does before measuring amplitude and
+    # coherence, so this is the same view those numbers are computed on.
+    # With a mean removed, zero IS a meaningful midpoint, so a diverging
+    # ramp is now the right choice rather than the wrong one.
+    def anom(z, k):
+        sl = crop_of(z)
+        f = np.array(z[k][sl], dtype="float32")
+        m = z["land"][sl]
+        f[~m] = np.nan
+        return f - np.nanmean(f)
+
+    alim = max(float(np.nanpercentile(np.abs(anom(z, "truth_%s" % day)), 99))
+               for _, z in grids)
     elim = max(float(np.nanpercentile(
         np.abs(z["det_%s" % day] - z["truth_%s" % day])[z["hold"]], 99))
         for _, z in grids)
@@ -79,9 +121,9 @@ def main():
     titles = ["NASA POWER, interpolated", "model", "AORC truth", "|model − truth|"]
 
     fig, ax = plt.subplots(len(grids), 4,
-                           figsize=(ps.WIDE, 1.95 * len(grids)))
+                           figsize=(ps.WIDE, 2.05 * len(grids)))
     ax = np.atleast_2d(ax)
-    fig.subplots_adjust(wspace=0.06, hspace=0.10)
+    fig.subplots_adjust(wspace=0.30, hspace=0.05, bottom=0.085)
 
     for r, (tag, z) in enumerate(grids):
         dx = float(z["dx_km"])
@@ -100,8 +142,9 @@ def main():
                 im = A.imshow(show(err), cmap=ps.ramp(ps.SEQUENTIAL),
                               vmin=0, vmax=elim)
             else:
-                im = A.imshow(show(z[cols[c]]), cmap=ps.ramp(ps.DIVERGING),
-                              vmin=lo, vmax=hi)
+                im = A.imshow(np.ma.masked_invalid(anom(z, cols[c])),
+                              cmap=ps.ramp(ps.DIVERGING),
+                              vmin=-alim, vmax=alim)
             A.set_xticks([]); A.set_yticks([])
             A.add_patch(plt.Rectangle(
                 (j0 - sl[1].start - .5, i0 - sl[0].start - .5),
@@ -123,13 +166,19 @@ def main():
                 if r == 0:
                     cb.set_label("°C", fontsize=6.0)
 
-    fig.text(0.5, 0.055,
-             "%s, %s. Black box: the Austin holdout. One colour scale across "
-             "all rows; rows differ only in grid. The coarse column hardly "
-             "changes - NASA POWER is ~55 km however it is interpolated - "
-             "while the truth column gains detail the model column does not "
-             "follow." % (day, dates.get(day, "")),
-             ha="center", fontsize=5.4, color=ps.GREY)
+    cap = (
+        "%s, %s. Black box: the Austin holdout. One colour scale across all "
+        "rows; rows differ only in grid.\n"
+        "Columns 1\u20133 are anomalies from each crop's own mean \u2014 the view "
+        "the amplitude and coherence numbers are measured on.\n"
+        "The coarse column hardly changes, NASA POWER being ~55 km however it "
+        "is interpolated. The truth AND model columns both gain\n"
+        "detail \u2014 and that is the point: the 5 km model's texture looks "
+        "right while holdout RMSE rises 0.694 \u2192 0.708 \u2192 0.752. "
+        "Structure of the right character, not in the right place."
+    ) % (day, dates[day])
+    fig.text(0.5, 0.062, cap, ha="center", va="top", fontsize=5.4,
+             color=ps.GREY, linespacing=1.5)
 
     ps.save(fig, OUT, "F14_resolution_inference_maps")
     plt.close(fig)
