@@ -804,6 +804,166 @@ def check_no_dead_channels(ds: xr.Dataset) -> None:
             f"Fix the source or drop the channel from dataset.input_channels.")
 
 
+def assemble_streaming(coarse: xr.Dataset, truth: xr.Dataset,
+                       statics: xr.Dataset, cfg, tgrid: TargetGrid,
+                       out_zarr: str, chunks: dict,
+                       time_chunk: int = 64) -> Normalizer:
+    """assemble() + write(), without ever holding (T, C, y, x) in memory.
+
+    WHY THIS EXISTS. assemble() materialises the whole input stack with one
+    np.stack. That is 1.4 GB at 10 km and 5.7 GB at 5 km, both fine. At 1 km
+    the grid is 919 x 999 = 918,081 cells and the same array is 140.8 GB, with
+    a second copy live during the stack - so the 1 km question is not a config
+    change, it is this function.
+
+    Nothing else about the build is large. Only ONE input channel is dynamic
+    (coarse_tmp); the other twenty are statics broadcast over time and two
+    day-of-year channels. Resident cost before the stack is the single coarse
+    channel plus the truth, ~13 GB at 1 km. So the stack and the write are
+    streamed in time blocks and everything else is left exactly as it was.
+
+    EXACTNESS. This path must produce the same store as assemble() + write(),
+    or the 10 km results stop being reproducible from a clean checkout. Two
+    choices make that automatic rather than hoped for:
+
+      - climatologies come from `doy_climatology` called on the SAME
+        single-channel arrays, not from a streamed re-derivation, so there is
+        no change of summation order;
+      - the normaliser is fitted by `Normalizer.fit` reading the channels back
+        out of the finished store, so it sees byte-for-byte the values that
+        were written.
+
+    Subtracting the climatology per block is elementwise and so is identical
+    to subtracting it once over the full array.
+
+    tests/test_streaming_build.py pins the equality on a synthetic store.
+    """
+    coarse, truth = xr.align(coarse, truth, join="inner")
+    times = pd.DatetimeIndex(coarse["time"].values)
+    T = len(times)
+    ny, nx = tgrid.shape
+    in_names = cfg["dataset"]["input_channels"]
+    tg_names = cfg["dataset"]["target_channels"]
+    tchan = time_channels(times, in_names, (ny, nx))
+    split = assign_splits(times, cfg["time"])
+    doy0 = times.dayofyear.values - 1
+
+    # Materialise each source ONCE. `coarse[name].values` rebuilds the whole
+    # array on every access, so slicing it inside the block loop would pay the
+    # full cost per block instead of once.
+    dyn = {n: coarse[n].values.astype("float32") for n in in_names if n in coarse}
+    tru = {n: truth[n].values.astype("float32") for n in tg_names}
+    stat = {n: statics[n].values.astype("float32") for n in in_names
+            if n in statics}
+
+    anom = cfg.get("anomaly", {}) or {}
+    clim_vars: dict = {}
+    clim_in_for: dict = {}
+    clim_out_for: dict = {}
+    if anom.get("enabled", False):
+        train = split == "train"
+        if not train.any():
+            raise ValueError("anomaly.enabled but the train split is empty")
+        smooth = int(anom.get("smooth_days", 15))
+        c_in = doy_climatology(dyn["coarse_tmp"], times, train, smooth)
+        c_out = doy_climatology(tru["tmp"], times, train, smooth)
+        clim_in_for["coarse_tmp"] = c_in
+        clim_out_for["tmp"] = c_out
+        clim_vars = {"clim_coarse_tmp": c_in, "clim_tmp": c_out}
+        print(f"[anomaly] subtracted {smooth}-day-smoothed DOY climatology "
+              f"(fit on {int(train.sum())} train days)")
+        for nm in in_names:
+            if nm == "coarse_tmp" or not nm.startswith("coarse_"):
+                continue
+            c = doy_climatology(dyn[nm], times, train, smooth)
+            clim_in_for[nm] = c
+            clim_vars[f"clim_{nm}"] = c
+
+    # Dead-channel detection needs the global range, so it is accumulated over
+    # the blocks and asserted at the end rather than skipped.
+    lo = np.full(len(in_names), np.inf)
+    hi = np.full(len(in_names), -np.inf)
+    nfin = np.zeros(len(in_names), dtype="int64")
+
+    out = Path(out_zarr)
+    tstep = int(chunks.get("time", 32))
+    first = True
+    for s in range(0, T, time_chunk):
+        e = min(s + time_chunk, T)
+        sl = slice(s, e)
+        n = e - s
+        d0 = doy0[sl]
+
+        inp = np.empty((n, len(in_names), ny, nx), dtype="float32")
+        for k, name in enumerate(in_names):
+            if name in dyn:
+                a = dyn[name][sl]
+            elif name in stat:
+                a = np.broadcast_to(stat[name], (n, ny, nx))
+            elif name in tchan:
+                a = tchan[name][sl]
+            else:
+                raise KeyError(f"input channel '{name}' not found in sources")
+            if name in clim_in_for:
+                a = a - clim_in_for[name][d0]
+            inp[:, k] = a
+            f = inp[:, k][np.isfinite(inp[:, k])]
+            if f.size:
+                lo[k] = min(lo[k], float(f.min()))
+                hi[k] = max(hi[k], float(f.max()))
+                nfin[k] += f.size
+
+        tgt = np.empty((n, len(tg_names), ny, nx), dtype="float32")
+        for k, name in enumerate(tg_names):
+            a = tru[name][sl]
+            if name in clim_out_for:
+                a = a - clim_out_for[name][d0]
+            tgt[:, k] = a
+
+        ds_c = _to_dataset(inp, tgt, times[sl], split[sl], in_names, tg_names,
+                           tgrid, clim_vars if first else None)
+        for v in ds_c.variables:
+            ds_c[v].encoding = {}
+        if first:
+            enc = {"input": {"chunks": (tstep, len(in_names), ny, nx)},
+                   "target": {"chunks": (tstep, len(tg_names), ny, nx)}}
+            ds_c.to_zarr(out, mode="w", consolidated=False, encoding=enc)
+            first = False
+        else:
+            ds_c.to_zarr(out, append_dim="time", consolidated=False)
+        print(f"[stream] {e}/{T} days", flush=True)
+
+    dead = [n for k, n in enumerate(in_names)
+            if n not in MAY_BE_CONSTANT and (nfin[k] == 0 or hi[k] - lo[k] == 0.0)]
+    if dead:
+        raise ValueError(
+            f"input channel(s) {dead} are constant over the whole domain and "
+            f"every timestep - they carry no information. Usual causes: a "
+            f"missing optional dependency (coastal_dist needs geopandas and "
+            f"shapely), or a source raster that does not cover the domain.")
+
+    import zarr as _zarr
+    _zarr.consolidate_metadata(str(out))
+
+    # Fitted from the finished store, channel by channel, so Normalizer.fit
+    # sees exactly the written values and the stats match fit_normalizer's.
+    nz = Normalizer()
+    dsz = xr.open_zarr(out)
+    tr = np.where(dsz["split"].values == "train")[0]
+    for i, name in enumerate(in_names):
+        if name in NO_NORMALIZE:
+            continue
+        nz.fit(f"in::{name}",
+               dsz["input"].isel(channel_in=i, time=tr).values)
+    for i, name in enumerate(tg_names):
+        nz.fit(f"out::{name}",
+               dsz["target"].isel(channel_out=i, time=tr).values)
+    nz.save(out.parent / "norm_stats.json")
+    print(f"[dataset] streamed {out} ({T} steps) and "
+          f"{out.parent / 'norm_stats.json'}")
+    return nz
+
+
 def write(ds: xr.Dataset, nz: Normalizer, out_zarr: str, chunks: dict) -> None:
     out = Path(out_zarr)
     ds = ds.chunk({"time": chunks.get("time", 32)})
@@ -816,7 +976,8 @@ def write(ds: xr.Dataset, nz: Normalizer, out_zarr: str, chunks: dict) -> None:
 
 
 def main(synthetic: bool, n: int, size: int, norm_from: str | None = None,
-         out_zarr: str | None = None) -> None:
+         out_zarr: str | None = None, stream: bool = False,
+         time_chunk: int = 64) -> None:
     cfg = load_config("data")
     if synthetic:
         ds, _ = build_synthetic(n, size, cfg)
@@ -825,6 +986,18 @@ def main(synthetic: bool, n: int, size: int, norm_from: str | None = None,
         coarse = load_coarse(cfg, tgrid)
         truth = load_truth(cfg, tgrid)
         statics = load_statics(cfg, tgrid, truth)
+        if stream:
+            # The streaming path writes as it goes, so there is no in-memory
+            # dataset left to normalise or check afterwards - it does both
+            # itself and returns. --norm-from is refused rather than ignored,
+            # because silently refitting would break a zero-shot transfer.
+            if norm_from:
+                raise SystemExit("--stream does not support --norm-from yet; "
+                                 "the streaming normaliser always refits")
+            assemble_streaming(coarse, truth, statics, cfg, tgrid,
+                               out_zarr or cfg["dataset"]["out_zarr"],
+                               cfg["dataset"].get("chunks", {}), time_chunk)
+            return
         ds = assemble(coarse, truth, statics, cfg, tgrid)
 
     if not synthetic:
@@ -856,5 +1029,12 @@ if __name__ == "__main__":
     ap.add_argument("--norm-from", default=None,
                     help="reuse an existing norm_stats.json instead of fitting "
                          "(required for zero-shot transfer to a new domain)")
+    ap.add_argument("--stream", action="store_true",
+                    help="write the store in time blocks instead of stacking "
+                         "the whole (T, C, y, x) array; required at 1 km, "
+                         "where that array is 140.8 GB")
+    ap.add_argument("--time-chunk", type=int, default=64,
+                    help="days per streamed block (default 64)")
     args = ap.parse_args()
-    main(args.synthetic, args.n, args.size, args.norm_from, args.out_zarr)
+    main(args.synthetic, args.n, args.size, args.norm_from, args.out_zarr,
+         args.stream, args.time_chunk)

@@ -1,0 +1,58 @@
+# South-Central store at 1 km, AORC truth. A FOURTH result set, not a
+# replacement for 25/10/5 km. RMSE is not comparable across grids.
+#
+# READ THIS BEFORE TRUSTING ANYTHING BUILT FROM IT.
+#
+# The prize was measured before this config was written, by block-averaging
+# AORC over the Austin holdout and taking each octave's detail as the finer
+# field minus the coarser field upsampled back (scripts/subgrid_information.py):
+#
+#   octave                            sd      static   day-varying
+#   1 km detail below  5 km        0.1540    0.1181      0.0988
+#   5 km detail below 10 km        0.1455    0.1019      0.1038
+#   10 km detail below 25 km       0.2015    0.1380      0.1469
+#
+# The octaves are FLAT. There is no cliff below 10 km and no jackpot - each
+# carries about 0.15 degC. The day-varying half is the half a model captures
+# at only r ~ 0.30, so the realistically capturable prize here is ~0.03 degC,
+# which is the same order as the MEASURED refinement penalty from 10 to 5 km
+# (+0.0199 degC [+0.0103, +0.0298]). Station RMSE has already moved the wrong
+# way three times: 0.8993 -> 0.9120 -> 0.9318 at 25/10/5 km.
+#
+# So the expectation for this store is that it makes station skill WORSE, and
+# the result worth having is a fourth point on that line rather than a better
+# model. F14 shows why: at 5 km the model already emits fine structure that
+# looks right and lands in the wrong place.
+#
+# THE TRUTH IS WEAKEST HERE. AORC is 0.00833 deg - 0.93 km lat, 0.80 km lon
+# at this latitude - so a 1 km cell averages ~1.1 source cells. That is a
+# resample, not an aggregation, and it is the one place in this project where
+# the target carries its own pixel noise into the cell value. The 5 km store
+# averages ~25 source cells and does not have this problem. Any amplitude
+# measured below ~3 km on this grid should be read as including AORC's own
+# noise floor.
+#
+# --stream IS NOT OPTIONAL. build_target_grid gives 919 x 999 = 918,081 cells,
+# so assemble()'s np.stack of (T, C, y, x) is 140.8 GB with a second copy live
+# during the stack. assemble_streaming writes in time blocks instead; the
+# resident cost is then the single dynamic channel plus the truth, ~13 GB.
+#
+# Usage (compute node, not a login node):
+#   DOWNSCALE_CONFIG_data=configs/data_sc_1km.yaml \
+#     python -m data.build_dataset --stream --time-chunk 32
+extends: data_sc_super
+
+truth_source: "aorc"
+
+grid:
+  # 5x finer than the 5 km grid, 24.8x the cells. Downscaling factor from
+  # POWER becomes ~50 km -> 1 km, i.e. 50x rather than the 10x at 5 km.
+  target_res_m: 1000
+
+dataset:
+  out_zarr: "data_store_sc/km1/dataset.zarr"
+  # One day per chunk, as at 5 km and for the same reason: the store is read
+  # with shuffle=True, so every random training sample decompresses a whole
+  # chunk. A 32-day chunk of this channel set would be 2.5 GB at 1 km.
+  chunks:
+    time: 1
