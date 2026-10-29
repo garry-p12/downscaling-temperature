@@ -935,8 +935,19 @@ def assemble_streaming(coarse: xr.Dataset, truth: xr.Dataset,
         for v in ds_c.variables:
             ds_c[v].encoding = {}
         if first:
-            enc = {"input": {"chunks": (tstep, len(in_names), ny, nx)},
-                   "target": {"chunks": (tstep, len(tg_names), ny, nx)}}
+            # Spatial chunking is OPTIONAL and defaults to the full extent, so
+            # every existing store keeps the layout it was built with. It
+            # matters only where a day is too big to decompress per training
+            # sample: at 1 km one day of input is 21 x 919 x 999 x 4 = 77 MB,
+            # and training draws 4 patches per day, so a full-extent chunk
+            # would decompress ~338 GB per epoch to use 48x48 windows of it.
+            # training/dataset.py reads only the patch window; that read is
+            # only cheap if the chunks are smaller than the window's
+            # neighbourhood, so the two changes are useless apart.
+            cy = int(chunks.get("y", ny)) or ny
+            cx = int(chunks.get("x", nx)) or nx
+            enc = {"input": {"chunks": (tstep, len(in_names), cy, cx)},
+                   "target": {"chunks": (tstep, len(tg_names), cy, cx)}}
             ds_c.to_zarr(out, mode="w", consolidated=False, encoding=enc)
             first = False
         else:

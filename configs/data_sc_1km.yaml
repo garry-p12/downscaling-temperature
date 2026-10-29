@@ -54,5 +54,21 @@ dataset:
   # One day per chunk, as at 5 km and for the same reason: the store is read
   # with shuffle=True, so every random training sample decompresses a whole
   # chunk. A 32-day chunk of this channel set would be 2.5 GB at 1 km.
+  #
+  # SPATIAL chunking is new here and is not cosmetic. training/dataset.py
+  # draws a 48x48 patch per sample; with a chunk spanning the full 919 x 999
+  # grid, reading that patch decompresses the whole day - 21 x 919 x 999 x 4
+  # = 77 MB - and at 4 patches per day over ~1100 training days that is
+  # ~338 GB per epoch to use 48x48 corners of it. 128 x 128 chunks are 1.4 MB
+  # each, a 48x48 window touches at most four of them, and the epoch cost
+  # falls to ~13 GB. The reader was changed to match: it now picks the window
+  # before the read instead of loading the day and cropping afterwards, and
+  # the two changes are useless apart.
+  #
+  # 128 rather than 64 because Lustre is unhappy with very many small files:
+  # 8 x 8 spatial chunks over 1826 days is ~117k objects of 1.4 MB, where 64
+  # would be ~438k.
   chunks:
     time: 1
+    y: 128
+    x: 128

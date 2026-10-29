@@ -116,21 +116,37 @@ class DownscaleDataset(Dataset):
         return (self.rng.randint(0, max(1, self.H - self.patch + 1)),
                 self.rng.randint(0, max(1, self.W - self.patch + 1)))
 
-    def _crop(self, arr):                      # arr: (C, H, W)
+    def _window(self) -> tuple[slice, slice]:
+        """The (y, x) window this sample will use, decided BEFORE the read.
+
+        This used to be `_crop`, applied to the whole field after it had been
+        loaded, normalised and masked. Reading the day and then throwing away
+        all but a 48x48 corner of it costs nothing at 10 km, where a day of
+        input is 0.78 MB. At 1 km it is 21 x 919 x 999 x 4 = 77 MB per sample
+        and, with 4 patches per day over ~1100 training days, ~338 GB
+        decompressed per epoch. Choosing the window first turns that into a
+        read of the window itself.
+
+        The RNG is consumed exactly as before - one `_sample_origin` call per
+        __getitem__, in the same order - so a given seed draws the same
+        patches it always did. tests/test_patch_window.py pins that against
+        the old read-then-crop implementation.
+        """
         if self.holdout_mode == "only" and self.box is not None:
             i0, i1, j0, j1 = self.box
-            return arr[:, i0:i1, j0:j1]
+            return slice(i0, i1), slice(j0, j1)
         if self.patch is None or (self.patch >= self.H and self.patch >= self.W):
-            return arr
+            return slice(None), slice(None)
         i, j = self._sample_origin()
-        return arr[:, i:i + self.patch, j:j + self.patch]
+        return slice(i, i + self.patch), slice(j, j + self.patch)
 
     # ------------------------------------------------------------------ #
     def __getitem__(self, k: int):
         t = int(self.index[k % len(self.index)])
-        sample = self.ds.isel(time=t)
+        sy, sx = self._window()
+        sample = self.ds.isel(time=t, y=sy, x=sx)
         x = sample["input"].values[self.chan_idx].astype("float32")
-        y = sample["target"].values.astype("float32")    # (C_out, H, W)
+        y = sample["target"].values.astype("float32")    # (C_out, h, w)
 
         for c, name in enumerate(self.in_names):
             if name in NO_NORMALIZE:            # keep 0/1 indicators intact
@@ -147,13 +163,13 @@ class DownscaleDataset(Dataset):
         # Loss mask: usable truth (land) AND outside the spatial holdout.
         mi = self.mask_index()
         m = x[mi:mi + 1].copy() if mi is not None \
-            else np.ones((1, self.H, self.W), dtype="float32")
+            else np.ones((1,) + x.shape[1:], dtype="float32")
         if self.holdout_grid is not None:
-            m = m * self.holdout_grid[None]
+            # Windowed with the sample, so the holdout stays excluded from the
+            # loss cell-for-cell. This is the whole basis of the reported
+            # result and is pinned by tests/test_patch_window.py.
+            m = m * self.holdout_grid[sy, sx][None]
 
-        both = self._crop(np.concatenate([x, y, m], axis=0))
-        nx, ny = x.shape[0], y.shape[0]
-        x, y, m = both[:nx], both[nx:nx + ny], both[nx + ny:]
         t = lambda a: torch.from_numpy(np.ascontiguousarray(a))  # noqa: E731
         return t(x), t(y), t(m)
 
