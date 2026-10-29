@@ -16,12 +16,26 @@
 #   six chances to be placed where one long job has one. The 2 h vista_multires.sh
 #   sat PENDING for exactly this reason.
 #
-#   Cost. The two grids are not comparable. Per-sample work scales with cell
-#   count: 25 km is 38x40 = 1520 cells against 10 km's 9300, and 5 km is
-#   185x200 = 37000. Against a MEASURED 10.5 min per seed on the 21-channel
-#   10 km store (job 1076761), that is roughly 2 min at 25 km and 42 min at
-#   5 km. One walltime for both wastes an hour of 25 km reservation or starves
-#   5 km. Walltime is therefore passed in with the submission, not set here.
+#   Cost. The grids are not comparable. Per-sample work USED to scale with
+#   cell count, because __getitem__ loaded the whole day and then cropped a
+#   48x48 patch out of it: 25 km is 38x40 = 1520 cells against 10 km's 9300,
+#   and 5 km is 185x200 = 37000. Against a MEASURED 10.5 min per seed on the
+#   21-channel 10 km store (job 1076761), that was roughly 2 min at 25 km and
+#   42 min at 5 km.
+#
+#   That scaling no longer holds. The reader now picks the patch window before
+#   the read, so GPU work is set by patch_size alone and I/O by the chunking.
+#   1 km would otherwise have been ~100x the 10 km cost for the same 48x48
+#   patches. Treat the old per-grid timings as upper bounds and keep passing
+#   walltime in with the submission rather than setting it here.
+#
+#   PATCH SIZE IS 48 CELLS AT EVERY GRID, which means the physical extent
+#   varies: 1200 km at 25 km, 480 at 10, 240 at 5, and 48 at 1 - smaller than
+#   one ~55 km POWER cell. That is a real asymmetry and it is kept anyway,
+#   because the other three arms were run this way and changing it at 1 km
+#   alone would confound grid with receptive field. The 5 km patch 48 vs 96
+#   test found no effect (-0.0000 [-0.0058, +0.0059]), which is the evidence
+#   that this matters less than it looks.
 #
 # Do NOT size this from README 10's "DeepSD ~3.5 min" - that is the 8-channel
 # store, and trusting it is what made the Tmin job time out.
@@ -38,6 +52,7 @@ mkdir -p logs checkpoints
 case "$TAG" in
     25km) CFG=configs/data_sc_25km.yaml; STORE=data_store_sc/km25/dataset.zarr ;;
     5km)  CFG=configs/data_sc_5km.yaml;  STORE=data_store_sc/km5/dataset.zarr ;;
+    1km)  CFG=configs/data_sc_1km.yaml;  STORE=data_store_sc/km1/dataset.zarr ;;
     *)    echo "!!! unknown TAG '$TAG'"; exit 2 ;;
 esac
 
