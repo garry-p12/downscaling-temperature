@@ -213,7 +213,17 @@ def _truth_aorc(cfg, tgrid: TargetGrid) -> xr.Dataset:
     # the mixed-layer mean - so it gets its own stores and its own config.
     stat = src.get("daily_stat", "mean")
     tag = "daily" if stat == "mean" else f"daily{stat}"
-    stores = sorted(Path(src["out_dir"]).glob(f"aorc_*_{tag}.zarr"))
+    # The year must sit immediately before the tag. `aorc_*_{tag}.zarr` also
+    # matches aorc_<domain>_<year>_dswrf_{tag}.zarr, the shortwave stores the
+    # solar work added on 2026-10-17, so the glob found TEN "year stores" for
+    # a five-year record. That one is benign by luck rather than design -
+    # combine="by_coords" merges on the variable NAME, so time stays 1826 and
+    # `variables[0]` still selects temperature; the values were verified
+    # identical with and without them. But it opens and decompresses twice the
+    # data for nothing, which is enough to OOM a shared login node, and a
+    # future per-variable store that happened to reuse TMP_2maboveground would
+    # concatenate instead of merge and corrupt the target silently.
+    stores = sorted(Path(src["out_dir"]).glob(f"aorc_*_[0-9][0-9][0-9][0-9]_{tag}.zarr"))
     if not stores:
         raise FileNotFoundError(
             f"No aorc_*_{tag}.zarr in {src['out_dir']}. Build them with "
