@@ -97,3 +97,67 @@ def test_the_measurement_filter_stays_far_from_the_boundary():
     rim[0, 0, :] = rim[0, -1, :] = rim[0, :, 0] = rim[0, :, -1] = 1.0
     leaked = _smooth(rim, max(sigmas))[0]
     assert float(np.abs(leaked[_interior((1, 93, 100), 20)]).max()) < 1e-6
+
+
+def test_the_fft_path_is_the_same_filter_as_the_fir_one():
+    """Above FFT_SIGMA_CELLS the coarse term is synthesised by transform.
+
+    That switch exists only for cost - at 1 km sigma is 160 cells and the FIR
+    kernel makes one resolution_skill ensemble an 18-hour job - so the two
+    paths have to be the same operation, not merely both plausible. Compared
+    at a sigma where each is affordable, on the statistics that matter: the
+    realised standard deviation, and the spatial autocorrelation that IS the
+    filter's signature. The draws differ (the paths consume the RNG
+    differently), so this is a distributional comparison, not elementwise.
+    """
+    import evaluation.stochastic as S
+
+    # THE GEOMETRY MATTERS AND IS CHOSEN TO MATCH PRODUCTION. The real 1 km
+    # case is sigma 160 on 919 x 999, a grid only 5.7x sigma, so that ratio is
+    # reproduced here (sigma 40 on 240 x 250, 6.0x). It is not an arbitrary
+    # small grid: the subtle way to get this wrong is an unpadded (periodic)
+    # transform, which is exactly stationary and matches at short lag but
+    # wraps the long ones, and the size of that error depends entirely on
+    # grid/sigma. At 20x it is undetectable; at the production 5.7x the FIR
+    # filter gives -0.152 at lag 480 where periodic gives -0.006. A test on a
+    # comfortably large grid would have passed the broken version.
+    shape, dx = (40, 240, 250), 4.0          # sigma = 40 cells, grid 6.0x that
+    model = {"offset_sd": 0.0, "band_sds": [0.0, 0.0, 0.0, 0.0],
+             "coarse_sd": 1.0, "edges_km": (20.0, 40.0, 80.0, 160.0)}
+    keep = S.FFT_SIGMA_CELLS
+    try:
+        S.FFT_SIGMA_CELLS = 1e9                      # force FIR
+        a = S.sample_error(shape, model, dx, np.random.default_rng(0))
+        S.FFT_SIGMA_CELLS = 0.0                      # force FFT
+        b = S.sample_error(shape, model, dx, np.random.default_rng(0))
+    finally:
+        S.FFT_SIGMA_CELLS = keep
+
+    m = _interior(shape, 30)
+    ra, rb = float(a[:, m].std()), float(b[:, m].std())
+    assert 0.9 < rb / ra < 1.1, "sd differs: FIR %.4f vs FFT %.4f" % (ra, rb)
+
+    def acf(x, lag):
+        y = x - x.mean()
+        return float((y[:, :, :-lag] * y[:, :, lag:]).mean() / y.var())
+
+    for lag in (10, 20, 40, 80, 120):
+        ca, cb = acf(a, lag), acf(b, lag)
+        assert abs(ca - cb) < 0.05, (
+            "autocorrelation differs at lag %d: FIR %+.4f vs FFT %+.4f"
+            % (lag, ca, cb))
+
+
+def test_the_fft_threshold_leaves_every_published_grid_on_the_fir_path():
+    """25, 10 and 5 km must not change path, or published numbers move.
+
+    sigma is the coarse band edge in cells, 160 km / dx: 6.4 at 25 km, 16 at
+    10 km, 32 at 5 km, 160 at 1 km. Only the last may cross.
+    """
+    import evaluation.stochastic as S
+
+    for dx, expect_fft in ((25.0, False), (10.0, False), (5.0, False),
+                           (1.0, True)):
+        sig = 160.0 / dx
+        assert (sig > S.FFT_SIGMA_CELLS) is expect_fft, (
+            "dx %g km gives sigma %g cells; FFT=%s" % (dx, sig, not expect_fft))

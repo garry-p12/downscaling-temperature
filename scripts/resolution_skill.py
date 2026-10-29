@@ -87,6 +87,7 @@ GRIDS = [
     ("25 km", "configs/data_sc_25km.yaml", "data_store_sc/km25/dataset.zarr", "25km"),
     ("10 km", "configs/data_sc_aorc.yaml", "data_store_sc/aorc/dataset.zarr", "aorc"),
     ("5 km", "configs/data_sc_5km.yaml", "data_store_sc/km5/dataset.zarr", "5km"),
+    ("1 km", "configs/data_sc_1km.yaml", "data_store_sc/km1/dataset.zarr", "1km"),
 ]
 
 

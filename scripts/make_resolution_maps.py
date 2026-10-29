@@ -50,11 +50,14 @@ PAD_KM = 60.0          # context around the holdout box, in km not cells
 
 def load(d):
     out = []
-    for tag in ("25km", "10km", "5km"):
+    for tag in ("25km", "10km", "5km", "1km"):
         f = d / ("%s.npz" % tag)
         if f.exists():
             out.append((tag, np.load(f, allow_pickle=False)))
         else:
+            # Not an error: the figure is drawn from whichever grids have been
+            # exported, so it works before the 1 km arm exists and gains a row
+            # when it does.
             print("  %s missing" % f.name)
     return out
 

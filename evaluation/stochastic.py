@@ -44,6 +44,12 @@ import numpy as np
 
 from evaluation.texture import DEFAULT_EDGES_KM, decompose_bands
 
+# Above this sigma (in cells) the coarse term is synthesised with an FFT
+# instead of scipy's FIR Gaussian. 32 is exactly the 5 km value, so 25, 10 and
+# 5 km all stay on the original path and no published number can move; only
+# 1 km, at sigma 160, crosses it.
+FFT_SIGMA_CELLS = 32.0
+
 
 def fit_error_model(pred: np.ndarray, truth: np.ndarray, mask: np.ndarray,
                     dx_km: float, edges_km=DEFAULT_EDGES_KM) -> dict:
@@ -121,10 +127,43 @@ def sample_error(shape, model: dict, dx_km: float, rng,
         pad = int(np.ceil(3.0 * sig))
         T, H, W = shape
         c = np.empty((T, H, W), dtype="float32")
-        for k in range(T):
-            w = rng.standard_normal((H + 2 * pad, W + 2 * pad)).astype("float32")
-            c[k] = gaussian_filter(w, sig, mode="nearest")[pad:pad + H,
-                                                           pad:pad + W]
+        if sig > FFT_SIGMA_CELLS:
+            # gaussian_filter is a separable FIR with a 2*4*sigma+1 tap kernel,
+            # so its cost grows LINEARLY in sigma while sigma itself grows as
+            # 1/dx. At 10 km (sigma 16) a day-draw is 6 ms and at 5 km (32) it
+            # is 51 ms, but at 1 km (160) it is 7.4 s - 18 hours for one
+            # resolution_skill ensemble, against 2.1 h this way. The transform
+            # is the same convolution in O(N log N), and the Gaussian is its
+            # own transform, so this is the identical operation rather than an
+            # approximation of it.
+            #
+            # Thresholded rather than used everywhere: 10 km and 5 km stay on
+            # the exact code path that produced the published numbers, and
+            # tests/test_stochastic_edges.py pins the two against each other
+            # where both are affordable.
+            # Padded, like the FIR branch, and the pad is NOT droppable here
+            # even though a periodic convolution has no boundary to push away.
+            # Dropping it is 10x faster again and exactly stationary, which is
+            # why it looked right - but periodicity wraps the long lags. At
+            # the real 1 km geometry (sigma 160 on 919 x 999) the lag-480
+            # autocorrelation comes out -0.006 unpadded against -0.152 for the
+            # FIR filter, because opposite edges are forced into agreement.
+            # 480 cells is 480 km, half the domain and inside the scales the
+            # Austin box spans, so that is a changed field and not a cheaper
+            # one. Padded, every lag matches the FIR branch to four decimals.
+            hp, wp = H + 2 * pad, W + 2 * pad
+            ky = np.fft.fftfreq(hp)[:, None]
+            kx = np.fft.rfftfreq(wp)[None, :]
+            G = np.exp(-2.0 * (np.pi * sig) ** 2 * (ky ** 2 + kx ** 2))
+            for k in range(T):
+                w = rng.standard_normal((hp, wp))
+                c[k] = np.fft.irfft2(np.fft.rfft2(w) * G, s=(hp, wp))[
+                    pad:pad + H, pad:pad + W].astype("float32")
+        else:
+            for k in range(T):
+                w = rng.standard_normal((H + 2 * pad, W + 2 * pad)).astype("float32")
+                c[k] = gaussian_filter(w, sig, mode="nearest")[pad:pad + H,
+                                                               pad:pad + W]
         sd = float(c.std())
         if sd > 0:
             out = out + (model["coarse_sd"] / sd) * c
