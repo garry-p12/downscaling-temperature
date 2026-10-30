@@ -200,6 +200,20 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
     # time it reached the 5 km grid. Only three things are needed downstream:
     # the seed-mean on test, seed 0 on train (for the error model), and each
     # seed on test (for the ensemble).
+    #
+    # At 1 km that same array is 6.71 GB (919 x 999 x 1826 x 4), so the
+    # slicing above is what makes this grid possible at all, and the peak is
+    # still the largest thing here. Counted: truth, pa, anom, the clim
+    # broadcast inside to_absolute, and d are each 6.71 GB and live together
+    # inside the loop, about 34 GB, plus ~10 GB of retained split slices.
+    # Measured headroom is a gh node where the 1 km BUILD peaked at 70.6 GB
+    # and completed, so ~45 GB fits - but it is close enough that adding a
+    # fourth full-period array to this loop is the thing that breaks it.
+    #
+    # The climatologies are one zarr chunk each at 1 km (verified: two files
+    # under clim_tmp), so the lazy read in Store decompresses 1.35 GB in a
+    # single zstd call. That is fine on a compute node and is why the eager
+    # version could not run on a login node at all.
     det_te, det0_tr, seed_te = None, None, []
     for a in arms:
         pa = predict_all(st, a, "last")          # anomaly space, cached
