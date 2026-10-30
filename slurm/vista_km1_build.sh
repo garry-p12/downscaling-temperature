@@ -2,7 +2,7 @@
 #SBATCH -J km1build
 #SBATCH -o logs/km1build_%j.out
 #SBATCH -e logs/km1build_%j.err
-#SBATCH -p gh
+#SBATCH -p gg,gh
 #SBATCH -N 1
 #SBATCH -n 1
 #SBATCH -t 03:00:00
@@ -22,6 +22,18 @@
 # np.stack of (T, C, y, x) is 140.8 GB with a second copy live during it.
 # assemble_streaming writes in time blocks; resident cost is the one dynamic
 # channel plus the truth, ~13 GB, and a 32-day block is 2.47 GB.
+#
+# gg FIRST, AND THAT IS NOT A PREFERENCE. This build imports numpy, pandas,
+# xarray and rasterio and nothing else - there is no torch anywhere in
+# data/build_dataset.py, data/regrid.py, data/covariates.py or common/grid.py -
+# so it has no use for a GPU. Queued on gh alone it sat for four hours at
+# 360th of 616 pending, competing with training jobs for hardware it cannot
+# use. gg is the CPU partition: 148 pending, 144 cores per node, and slurm
+# starts the job in whichever of the two frees first.
+#
+# gh-dev is NOT an option for this one despite being the shallowest queue:
+# qdevelopment caps MaxWall at 02:00:00 and this asks for three hours.
+# Listing it would make the job unschedulable there, not faster.
 #
 # NOT A LOGIN NODE: ulimit -v is 8 GB per process there, and the AORC field
 # alone is 8.4 GB. Nothing about free memory changes that.
