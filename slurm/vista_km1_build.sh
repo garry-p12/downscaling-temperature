@@ -18,6 +18,16 @@
 # has already moved the wrong way three times (0.8993 -> 0.9120 -> 0.9318).
 # The result worth having is a fourth point on that line.
 #
+# RESULT, job 1109547 on 2026-10-30: COMPLETED in 00:42:44, MaxRSS 70.6 GB,
+# store 61 GB, check_store ok (21 channels, 1826 days). It started at 13:03 on
+# gh, not gg, and not at the 17:20 estimate slurm was quoting - backfill placed
+# it ~4 h early in a gap on the GPU partition. So listing both partitions paid
+# off, but not the way the comment below predicts: gh freed first.
+#
+# MaxRSS is the number to watch if this is ever rerun with more channels. The
+# 32-day block is 2.47 GB, but the resident cost is dominated by the truth and
+# the per-channel day arrays, and 70.6 GB on a 112 GB node leaves little slack.
+#
 # --stream IS NOT OPTIONAL. 919 x 999 = 918,081 cells, so assemble()'s
 # np.stack of (T, C, y, x) is 140.8 GB with a second copy live during it.
 # assemble_streaming writes in time blocks; resident cost is the one dynamic
