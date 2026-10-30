@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -87,8 +88,22 @@ class Store:
         self.i_test = np.where(self.split == "test")[0]
         self.times = pd.DatetimeIndex(self.ds["time"].values)
         self.doy = self.times.dayofyear.values - 1
-        self.clim = self.ds["clim_tmp"].values
-        self.clim_coarse = self.ds["clim_coarse_tmp"].values
+
+    # LAZY, and that is not a micro-optimisation. Each climatology is
+    # (366, y, x) float32: 13 MB at 10 km but 1.35 GB at 1 km, and loading
+    # both in __init__ cost 2.7 GB before any caller asked for them. A login
+    # node caps ulimit -v at 8 GB, so `station_panel --build-panel`, which
+    # only ever touches land and box, died in zstd decompression on the 1 km
+    # store. Nothing else changes: every call site reads these as attributes.
+    @cached_property
+    def clim(self) -> np.ndarray:
+        """Day-of-year climatology of the target, degC, fitted on train years."""
+        return self.ds["clim_tmp"].values
+
+    @cached_property
+    def clim_coarse(self) -> np.ndarray:
+        """The same for the interpolated coarse input."""
+        return self.ds["clim_coarse_tmp"].values
 
     @property
     def shape(self):
