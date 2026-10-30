@@ -37,11 +37,49 @@ OUT = REPO / "image_outputs" / "proposal"
 HOLD = dict(lon_min=-99.6, lon_max=-96.0, lat_min=28.7, lat_max=32.0)
 MODEL_10KM = 0.7047        # measured: 5-seed offset-corrected product vs AORC
 SUB_KM = 0.4243            # sub-km microclimate + siting, from 44 ISD stations
+# The between-seed RMSE floor for ONE architecture at 10 km, which is the
+# right floor here: panel (c) compares the same DeepSD across grids, not two
+# architectures against each other. RESOLUTION_GUIDANCE.md quotes 0.0191
+# instead - the median between-seed sd across the architecture SWEEP - and
+# that is a different and larger quantity. The 25 -> 10 km step is +0.019, so
+# which floor is drawn decides whether that step reads as real; both are
+# printed on the panel rather than one being chosen silently.
 NOISE = 0.0097
-# The proposal's four grids, plus 2.5 km to show the curve flattening.
+NOISE_SWEEP = 0.0191
+# The proposal's four grids, plus 2.5 km to show the curve flattening. Panel
+# (b) of P2 is AORC-derived and legitimately spans all five; panel P1 is not,
+# and filters to MEASURED below.
 RES = [("25 km", 27), ("10 km", 11), ("5 km", 5), ("2.5 km", 3), ("1 km", 1)]
+SKILL = REPO / "outputs" / "resolution" / "resolution_skill.json"
+
+
+def measured_model_error():
+    """Own-grid RMSE per grid, from the models that were actually trained.
+
+    This function exists because the constant it replaces was wrong in a way
+    that reversed the figure's conclusion. P1 used to hold model error flat at
+    MODEL_10KM for every grid at or below 10 km, on the reasoning that nothing
+    in the project had ever reduced it. Nothing did - but refining the grid
+    INCREASED it, 0.6937 -> 0.7083 -> 0.7515, so the old panel (a) drew a flat
+    orange line labelled "does not [fall]" while the measurement says it
+    rises, and panel (c) then reported every refinement as a gain. The same
+    error was corrected in RESOLUTION_GUIDANCE.md on 2026-10-29.
+
+    Read from resolution_skill.json rather than retyped, so the 1 km row
+    appears here by itself once that arm is trained, and so this cannot drift
+    away from the table the document quotes.
+    """
+    import json
+    if not SKILL.exists():
+        return {}
+    return {e["tag"]: float(e["rmse_own"]) for e in json.loads(SKILL.read_text())
+            if np.isfinite(e.get("rmse_own", np.nan))}
 # Which product anchors each grid, annotated once rather than under every tick.
-ANCHOR = "25 km NEX-GDDP  |  10 km IMERG  |  5 km HydroSCS  |  1 km AORC"
+# Keyed by grid so the note lists only the grids a panel actually plots -
+# advertising a 1 km product under axes that have no 1 km point is how a
+# reader concludes we measured one.
+ANCHOR = {"25 km": "NEX-GDDP", "10 km": "IMERG", "5 km": "HydroSCS",
+          "2.5 km": "", "1 km": "AORC"}
 
 
 def load_box():
@@ -89,6 +127,20 @@ def budget(a, km):
 
 
 def p1(plt, rows):
+    # Only grids with a TRAINED model get a point. 2.5 km and 1 km have no
+    # measured model error, and projecting one requires assuming the rise
+    # stops - which the 5 km measurement is the direct evidence against.
+    meas = measured_model_error()
+    rows = [dict(r, model=meas[r["name"]],
+                 cell=float(np.hypot(meas[r["name"]], r["rep"])),
+                 point=float(np.sqrt(meas[r["name"]] ** 2 + r["rep"] ** 2
+                                     + SUB_KM ** 2)))
+            for r in rows if r["name"] in meas]
+    if len(rows) < 2:
+        print("  P1: need resolution_skill.json with >=2 grids; "
+              "run scripts/resolution_skill.py")
+        return
+
     fig, ax = plt.subplots(1, 3, figsize=(ps.WIDE, 2.25))
     fig.subplots_adjust(wspace=0.42)
     x = np.arange(len(rows))
@@ -98,13 +150,14 @@ def p1(plt, rows):
     a.plot(x, [r["rep"] for r in rows], "-o", ms=3.5, color=ps.BLUE,
            label="representativeness\n(falls with resolution)")
     a.plot(x, [r["model"] for r in rows], "-s", ms=3.5, color=ps.ORANGE,
-           label="model error\n(does not)")
+           label="model error\n(rises, measured)")
     a.set_xticks(x); a.set_xticklabels(labs, fontsize=5.6)
     a.set_ylabel("error (°C)")
     a.set_ylim(0, 0.85)
     a.legend(loc="center left", fontsize=5.6)
-    a.text(0.0, -0.34, ANCHOR, transform=a.transAxes, fontsize=5.0,
-           color=ps.GREY, clip_on=False)
+    a.text(0.0, -0.34, "  |  ".join(f"{n} {ANCHOR[n]}" for n in labs
+                                    if ANCHOR.get(n)),
+           transform=a.transAxes, fontsize=5.0, color=ps.GREY, clip_on=False)
     ps.panel(a, "a")
 
     a = ax[1]
@@ -113,7 +166,9 @@ def p1(plt, rows):
     a.axhspan(0, SUB_KM, color=ps.GREY, alpha=.18, lw=0)
     a.text(len(rows) - 1, SUB_KM * 0.5, "sub-km + siting:\nno grid resolves it ",
            ha="right", va="center", fontsize=5.6, color=ps.GREY)
-    i10 = 1
+    # The marker follows the measured minimum. It used to be hardcoded to
+    # index 1, which was right only because the old curve fell monotonically.
+    i10 = int(np.argmin(pts))
     a.scatter([x[i10]], [pts[i10]], s=55, facecolor="none", edgecolor=ps.ORANGE,
               lw=1.2, zorder=5)
     a.annotate("recommended", (x[i10], pts[i10]), textcoords="offset points",
@@ -127,17 +182,27 @@ def p1(plt, rows):
     step = [pts[i] - pts[i + 1] for i in range(len(pts) - 1)]
     names = [f"{labs[i].split(chr(10))[0]}\n→ {labs[i+1].split(chr(10))[0]}"
              for i in range(len(pts) - 1)]
-    # Blue only where the step clears five noise floors. Everything below
-    # that is a change the measurement cannot defend as worth buying.
-    cols = [ps.BLUE if s > 5 * NOISE else ps.GREY for s in step]
+    # A step can now be NEGATIVE, which the old version could not express:
+    # refining past 10 km costs more model error than it removes
+    # representativeness. Blue where the step clears five noise floors,
+    # orange where it is a penalty, grey where it is neither.
+    cols = [ps.BLUE if sp > 5 * NOISE else ps.ORANGE if sp < 0 else ps.GREY
+            for sp in step]
     a.bar(np.arange(len(step)), step, width=.6, color=cols)
-    a.axhline(NOISE, ls=(0, (3, 2)), lw=0.7, color=ps.ORANGE)
-    a.text(len(step) - 0.5, NOISE * 1.4, "seed noise floor", ha="right",
-           fontsize=5.8, color=ps.ORANGE)
-    for i, s in enumerate(step):
-        a.text(i, s + 0.002, f"{s:.3f}", ha="center", fontsize=6)
+    a.axhline(0, lw=0.6, color=ps.BLACK)
+    for v, lab in ((NOISE, "seed noise floor (one architecture)"),
+                   (NOISE_SWEEP, "between-seed sd, architecture sweep")):
+        a.axhline(v, ls=(0, (3, 2)), lw=0.7, color=ps.GREY)
+        a.text(len(step) - 0.5, v, lab, ha="right", va="bottom",
+               fontsize=5.0, color=ps.GREY)
+    for i, sp in enumerate(step):
+        a.text(i, sp + (0.002 if sp >= 0 else -0.002), f"{sp:+.3f}",
+               ha="center", va="bottom" if sp >= 0 else "top", fontsize=6)
     a.set_xticks(np.arange(len(step))); a.set_xticklabels(names, fontsize=5.6)
     a.set_ylabel("uncertainty removed by the step (°C)")
+    lo, hi = min(step), max(step)
+    pad = 0.35 * max(hi - lo, 0.01)
+    a.set_ylim(min(lo - pad, -0.004), hi + pad)
     ps.panel(a, "c")
 
     ps.save(fig, OUT, "P1_resolution_decision"); plt.close(fig)
@@ -238,10 +303,22 @@ def main():
     a, km = load_box()
     rows = budget(a, km)
     sc = json.loads((REPO / "outputs/product/scorecard.json").read_text())
+    # The model column is MEASURED where a model was trained and blank where
+    # none was, rather than carrying the 10 km value forward. The printed
+    # table and P1 therefore agree; before this they could not, because
+    # budget() derives its own model column from a single constant.
+    meas = measured_model_error()
     print(f"{'resolution':<16}{'repres.':>9}{'model':>9}{'cell':>9}{'point':>9}")
     for r in rows:
+        m = meas.get(r["name"])
+        if m is None:
+            print(f"{r['name'].replace(chr(10),' '):<16}{r['rep']:>9.4f}"
+                  f"{'-':>9}{'-':>9}{'-':>9}   no model trained")
+            continue
+        cell = float(np.hypot(m, r["rep"]))
+        pt = float(np.sqrt(m ** 2 + r["rep"] ** 2 + SUB_KM ** 2))
         print(f"{r['name'].replace(chr(10),' '):<16}{r['rep']:>9.4f}"
-              f"{r['model']:>9.4f}{r['cell']:>9.4f}{r['point']:>9.4f}")
+              f"{m:>9.4f}{cell:>9.4f}{pt:>9.4f}")
     p1(plt, rows)
     p2(plt, rows, sc["structure_function"])
     p3(plt, sc)
