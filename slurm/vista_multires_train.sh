@@ -37,6 +37,32 @@
 #   test found no effect (-0.0000 [-0.0058, +0.0059]), which is the evidence
 #   that this matters less than it looks.
 #
+# MEASURED AT 1 KM, job 1110930 on 2026-10-30: ONE epoch took 25:42 wall,
+# MaxRSS 6.6 GB. Twenty epochs is therefore ~8.3 h, not the ~10.5 min the
+# 10 km seeds took. The reason is NOT the training reader, which benchmarks
+# at 121.8 ms/sample against 40.7 at 10 km - only 3x - and so contributes
+# ~9 min per epoch over 1096 days x 4 patches.
+#
+# It is VALIDATION. train.py builds val_ds with patch_size=None, so every
+# val day is a FULL-FIELD forward pass at batch_size 1: 365 days x 919 x 999
+# x 21 channels is ~28 GB read and 365 full-grid passes per epoch, about 15
+# min. That cost scales with cell count while the training half does not,
+# which is the thing the note above gets wrong - it reasons only about
+# patch_size and chunking.
+#
+# Walltime was raised on the already-queued seeds with
+#   scontrol update job=<id> TimeLimit=10:00:00
+# which slurm ACCEPTS from an unprivileged user and which preserves accrued
+# age (priority stayed 1701). Cancelling and resubmitting would have reset
+# it. Verify before assuming the reverse; the usual advice is that only
+# operators can raise a limit.
+#
+# If a future 1 km run needs to be shorter, thin VAL, not training. The LR
+# schedule is step-based with no early stopping and nothing downstream reads
+# best.pt for these arms - resolution_skill.py calls predict_all(st, a,
+# "last") - so validation here is diagnostics only and the trained weights
+# are unaffected by how often it runs.
+#
 # Do NOT size this from README 10's "DeepSD ~3.5 min" - that is the 8-channel
 # store, and trusting it is what made the Tmin job time out.
 #
