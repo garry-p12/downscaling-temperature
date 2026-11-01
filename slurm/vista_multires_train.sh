@@ -37,31 +37,46 @@
 #   test found no effect (-0.0000 [-0.0058, +0.0059]), which is the evidence
 #   that this matters less than it looks.
 #
-# MEASURED AT 1 KM, job 1110930 on 2026-10-30: ONE epoch took 25:42 wall,
-# MaxRSS 6.6 GB. Twenty epochs is therefore ~8.3 h, not the ~10.5 min the
-# 10 km seeds took. The reason is NOT the training reader, which benchmarks
-# at 121.8 ms/sample against 40.7 at 10 km - only 3x - and so contributes
-# ~9 min per epoch over 1096 days x 4 patches.
+# MEASURED AT 1 KM. Two jobs, solved together rather than read separately:
+# the 1-epoch smoke 1110930 ran 25:42 wall, and the three 20-epoch seeds
+# 1110931/2/3 ran 189:46, 190:39 and 195:29 on separate nodes. Solving
+# S + E = 25.7 and S + 20E = 189.8 gives a ONE-TIME SETUP of 17.1 min and an
+# epoch of 8.6 min. That predicts 190.5 min against the three measured, so
+# twenty epochs is ~3.2 h, not the ~10.5 min the 10 km seeds took.
+# MaxRSS 27.2 / 21.9 / 16.8 GB.
 #
-# It is VALIDATION. train.py builds val_ds with patch_size=None, so every
-# val day is a FULL-FIELD forward pass at batch_size 1: 365 days x 919 x 999
-# x 21 channels is ~28 GB read and 365 full-grid passes per epoch, about 15
-# min. That cost scales with cell count while the training half does not,
-# which is the thing the note above gets wrong - it reasons only about
-# patch_size and chunking.
+# The first version of this note read the smoke's 25:42 as the epoch cost and
+# projected 8.3 h. Wrong by 2.6x, because two thirds of that job was setup -
+# check_store streaming the 61 GB store, imports, cold Lustre - which a
+# single-epoch run cannot separate from the epoch. One measurement of a sum
+# cannot be attributed to one of its terms; two runs at different epoch
+# counts can, and that is the whole correction.
+#
+# The EXPLANATION went with it. That note blamed VALIDATION, on the grounds
+# that train.py builds val_ds with patch_size=None so every val day is a
+# full-field forward pass at batch_size 1, and put 15 min per epoch on it.
+# The 8.6 min epoch leaves no room for that: the training reader alone
+# benchmarks at 121.8 ms/sample, which over 1096 days x 4 patches is 8.9 min
+# and accounts for essentially the whole epoch. So val is cheap here, not
+# dominant - the GH200 clears a 919 x 999 x 21 forward fast enough that 365
+# of them vanish into the noise. How the epoch actually splits between reader
+# and val is NOT measured, and cannot be from wall clock alone; it needs
+# instrumentation inside train.py.
 #
 # Walltime was raised on the already-queued seeds with
 #   scontrol update job=<id> TimeLimit=10:00:00
 # which slurm ACCEPTS from an unprivileged user and which preserves accrued
-# age (priority stayed 1701). Cancelling and resubmitting would have reset
-# it. Verify before assuming the reverse; the usual advice is that only
-# operators can raise a limit.
+# age (priority stayed 1701, later climbing to 2222). Cancelling and
+# resubmitting would have reset it. Verify before assuming the reverse; the
+# usual advice is that only operators can raise a limit. That limit was 3x
+# the real need - harmless here, but it narrows the gaps backfill can use.
 #
-# If a future 1 km run needs to be shorter, thin VAL, not training. The LR
-# schedule is step-based with no early stopping and nothing downstream reads
-# best.pt for these arms - resolution_skill.py calls predict_all(st, a,
-# "last") - so validation here is diagnostics only and the trained weights
-# are unaffected by how often it runs.
+# Validation is still diagnostics only, which now matters for a different
+# reason than the old note gave. The LR schedule is step-based with no early
+# stopping and nothing downstream reads best.pt for these arms -
+# resolution_skill.py calls predict_all(st, a, "last") - so val frequency
+# cannot touch the trained weights. It is simply not the lever to pull for
+# walltime, because it is not where the time goes.
 #
 # Do NOT size this from README 10's "DeepSD ~3.5 min" - that is the 8-channel
 # store, and trusting it is what made the Tmin job time out.
