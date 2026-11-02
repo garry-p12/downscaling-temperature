@@ -185,10 +185,23 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
         print(f"  {tag}: no checkpoints matching {prefix}_s*, skipping")
         return None
 
+    # Stage clock. one_grid printed nothing between "=== 1 km" and the end,
+    # so a 2 h walltime kill said only that 1 km is slower than 2 h - not
+    # which of inference, the spectrum or the ensemble spent it. Each stage
+    # reports as it finishes, which is what makes the next walltime a
+    # measurement instead of another guess.
+    _t = [time.perf_counter()]
+
+    def stage(what):
+        now = time.perf_counter()
+        print(f"    [{tag}] {what}: {(now - _t[0]) / 60:.1f} min", flush=True)
+        _t[0] = now
+
     st = Store(store_path, cfg_name=cfg)
     tr, te, hold, land = st.i_train, st.i_test, st.m_hold, st.land
     dx, (i0, i1, j0, j1) = st.dx_km, st.box
     truth = st.to_absolute(st.truth())
+    stage("store open + truth")
 
     # Takes an ALREADY-SLICED (T, H, W) stack, not a full field plus an index.
     fill = lambda G: np.where(
@@ -229,6 +242,7 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
         det_te = (seed_te[-1].copy() if det_te is None
                   else det_te + seed_te[-1])
         del pa, anom, d
+        stage(f"seed {a}")
     det_te /= len(seed_te)
 
     rmse_own = float(np.sqrt(np.nanmean((det_te - truth[te])[:, hold] ** 2)))
@@ -238,6 +252,7 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
     crop = lambda G: (G[:, i0:i1, j0:j1]
                       - G[:, i0:i1, j0:j1].mean((1, 2))[:, None, None])
     spec = radial_spectrum(crop(det_te), crop(truth[te]), dx_km=dx)
+    stage("spectrum")
     eff = effective_resolution(spec, dx)
     # Undefined, not missing, on a coarse grid: a 25 km cell has a Nyquist
     # wavelength of 50 km, so no band at or below 30 km exists to average.
@@ -262,6 +277,7 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
         cols.append(np.stack([e[:, :, i, j] for i, j in ij], axis=-1))
         del e
     ens_cols = np.concatenate(cols)          # (members, days, stations)
+    stage("ensemble")
 
     # sigma_rep at THIS grid, from the 0-30 km station-pair structure function.
     # A pair difference of two point series exceeds the same difference taken

@@ -154,13 +154,31 @@ class Store:
 
 
 def predict_all(store: Store, arch: str, ckpt: str = "last",
-                device: str = "cpu", use_cache: bool = True) -> np.ndarray:
+                device: str | None = None, use_cache: bool = True) -> np.ndarray:
     """(T, H, W) model output in ANOMALY degC for every day in the store.
 
     Cached on (checkpoint bytes-mtime, store path, ckpt tag). The estimator in
     5.7 is fit on the train split, so the train days are needed too — this is
     deliberately the whole store, not the test split.
+
+    DEVICE DEFAULTS TO CPU AND THAT IS NOT AN OVERSIGHT HERE, though it was
+    one everywhere else: no call site in the repo has ever passed a device, so
+    every field in .field_cache was produced on one CPU core at batch size 1.
+    That is unnoticeable at 10 km (9,300 cells) and survivable at 5 km
+    (37,000), but 1 km is 918,081 cells, and resolution_skill.py timed out at
+    2 h on a GPU node without finishing the first of three seeds while the
+    GPU was idle.
+
+    So the device is now selectable, and selectable ONLY, via
+    DOWNSCALE_DEVICE. It is not auto-detected, because the cache key does not
+    include the device: conv fp32 differs in the last bits between CPU and
+    GPU, so auto-selecting cuda would mean any future cache purge silently
+    recomputes the published 10 km fields on different hardware than the ones
+    they were published from. Keeping cpu as the default makes every existing
+    cached array a hit and every existing number reproducible; set
+    DOWNSCALE_DEVICE=cuda for a grid whose fields do not exist yet.
     """
+    device = device or os.environ.get("DOWNSCALE_DEVICE", "cpu")
     path = REPO / "checkpoints" / arch / f"{ckpt}.pt"
     if not path.exists():
         raise FileNotFoundError(path)
