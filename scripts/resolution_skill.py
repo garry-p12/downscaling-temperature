@@ -54,10 +54,12 @@ Usage:
 """
 from __future__ import annotations
 
+import argparse
 import gzip
 import json
 import os
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -332,15 +334,69 @@ def one_grid(tag, cfg, store_path, prefix, keep=None):
                 per_station=per_stn)
 
 
+SKILL_JSON = OUT / "resolution_skill.json"
+
+
+def save(rows):
+    """Write after EVERY grid, not once at the end.
+
+    The 1 km arm is the expensive one and it is LAST in GRIDS, so a single
+    write at the end meant a walltime kill lost the new row and the three
+    cheap rows recomputed beside it. There is no resume inside one_grid, so
+    the only thing that can be salvaged is a grid that already finished.
+    """
+    OUT.mkdir(parents=True, exist_ok=True)
+    SKILL_JSON.write_text(json.dumps(rows, indent=1))
+
+
 def main():
+    ap = argparse.ArgumentParser(
+        description="Does training at a finer grid buy skill?")
+    ap.add_argument("--only", nargs="+", metavar="PREFIX", default=None,
+                    help="score only these grids, named by checkpoint prefix "
+                         "(25km aorc 5km 1km). The rest are read back from "
+                         "the existing resolution_skill.json so the table and "
+                         "the paired comparison stay whole. Splits the run by "
+                         "COST: 25/10/5 fit on a login node in minutes, while "
+                         "1 km needs ~34 GB and a compute node, and queueing "
+                         "all four together makes the cheap three wait for a "
+                         "slot they do not need.")
+    args = ap.parse_args()
+    want = set(args.only or [])
+    for w in want:
+        if w not in {g[3] for g in GRIDS}:
+            ap.error(f"unknown grid prefix {w!r}; "
+                     f"expected from {sorted(g[3] for g in GRIDS)}")
+
     print("=== station panels")
+    # Over ALL grids, never only the selected ones. The intersection is what
+    # makes station RMSE comparable across rows, so scoring one grid against
+    # a set computed from one panel would quietly change the quantity.
     keep = common_station_keys(GRIDS)
-    rows = []
+
+    prev = {}
+    if SKILL_JSON.exists():
+        prev = {e["tag"]: e for e in json.loads(SKILL_JSON.read_text())}
+
+    rows, fresh = [], set()
     for g in GRIDS:
-        print(f"=== {g[0]}")
+        tag, prefix = g[0], g[3]
+        if want and prefix not in want:
+            if tag in prev:
+                rows.append(prev[tag])
+                print(f"=== {tag}: read from the previous json, NOT rescored")
+            continue
+        print(f"=== {tag}")
+        # Timed per grid, because the cost of this script was twice
+        # mis-estimated from a guess when a measurement was available.
+        t0 = time.perf_counter()
         r = one_grid(*g, keep=keep)
+        dt = time.perf_counter() - t0
+        print(f"--- {tag} took {dt/60:.1f} min")
         if r:
             rows.append(r)
+            fresh.add(tag)
+            save(rows)
     if not rows:
         print("nothing to report"); return
 
@@ -409,9 +465,19 @@ def main():
         print(f"  zero means the ordering holds across sites; it does NOT")
         print(f"  account for between-seed spread.")
 
-    OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "resolution_skill.json").write_text(json.dumps(rows, indent=1))
-    print(f"\nwrote {OUT / 'resolution_skill.json'}")
+    # Which rows this run actually measured. Without this the table reads as
+    # one run's output when --only was passed, and a stale row is
+    # indistinguishable from a fresh one - the same way a hardcoded station
+    # count outlives the panel it describes.
+    stale = [r["tag"] for r in rows if r["tag"] not in fresh]
+    print(f"\nrescored this run: {', '.join(r['tag'] for r in rows if r['tag'] in fresh) or 'none'}")
+    if stale:
+        print(f"read from the previous json: {', '.join(stale)}")
+        print(f"  Those rows are a RECORD of the last run, not a check on")
+        print(f"  this one. Rerun without --only to make them a check again.")
+
+    save(rows)
+    print(f"wrote {SKILL_JSON}")
 
 
 if __name__ == "__main__":

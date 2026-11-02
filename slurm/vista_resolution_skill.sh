@@ -2,45 +2,59 @@
 #SBATCH -J resskill
 #SBATCH -o logs/resskill_%j.out
 #SBATCH -e logs/resskill_%j.err
-#SBATCH -p gh
 #SBATCH -N 1
 #SBATCH -n 1
-#SBATCH -t 06:00:00
+#SBATCH -p gh-dev
+#SBATCH -t 02:00:00
 #SBATCH -A ATM23014
 #
-# scripts/resolution_skill.py, which until now ran on a LOGIN NODE
-# (logs/resskill_login.out, 2026-10-29, three grids in a few minutes). The
-# 1 km row is what makes that impossible and this wrapper necessary.
+# scripts/resolution_skill.py for the 1 km grid ALONE. The other three ran on
+# a login node in minutes (logs/resskill_login.out, 2026-10-29) and still do;
+# only 1 km needs a compute node, so only 1 km is queued here.
 #
-# WHY NOT A LOGIN NODE ANY MORE. one_grid holds truth, pa, anom, the clim
+# WHY NOT A LOGIN NODE FOR 1 KM. one_grid holds truth, pa, anom, the clim
 # broadcast inside to_absolute, and d simultaneously; at 1 km each is
 # 919 x 999 x 1826 x 4 = 6.71 GB, so the loop sits near 34 GB plus ~10 GB of
 # retained split slices. A login node caps ulimit -v at 8 GB per process.
 # This is the same wall that stopped --build-panel until the climatologies
 # were made lazy in evaluation/fields.py.
 #
-# WHY gh AND NOT gg. Unlike vista_km1_build.sh, this one does need the GPU:
-# predict_all runs three seeds over 1826 days of full fields. The build is
-# pure numpy/xarray and belongs on the CPU partition; this is not.
+# WHY gh-dev, 2 h, AND --only 1km. The first version of this job asked for
+# 6 h on gh and sat PENDING for 14 h at Reason=Priority with StartTime
+# Unknown, because gh had 569 of 569 nodes allocated against 555 pending.
+# Three separate mistakes, all mine:
 #
-# WALLTIME. Estimated, not measured, and deliberately loose. The 1 km
-# training epoch ran 8.6 min for 365 full-field val passes plus 4384 patch
-# samples, which puts a full-field forward in the few-tenths-of-a-second
-# range; 3 seeds x 1826 days is then well under an hour of compute, with
-# Lustre reads of the 61 GB store the likelier cost. 6 h is roughly 2x the
-# honest estimate because there is NO RESUME - one_grid either finishes a
-# grid or loses it - and a too-short limit here costs a whole queue wait.
-# Record the real elapsed time below once it has run.
+#   The walltime was a guess doubled. The honest estimate was ~3 h and that
+#   estimate ignored evidence already in hand: training does 365 full-field
+#   1 km val passes inside an 8.6 min epoch, so 1826 days x 3 seeds of
+#   inference is tens of minutes, not hours. Backfill can only use a gap big
+#   enough for the limit asked, so 6 h bought nothing and cost placement.
 #
-# IT RERUNS ALL FOUR GRIDS, and that is wanted, not waste. main() has no
-# per-grid cache, so 25/10/5 are recomputed alongside 1 km; their rows are a
-# regression check. The published ladder is station RMSE 0.8993 / 0.9120 /
-# 0.9318 and own-grid RMSE 0.6937 / 0.7083 / 0.7515. If any of those moves,
-# something other than the new grid changed and the 1 km row is not to be
-# trusted either. Adding the 1 km panel does NOT move them by construction:
-# the four panels intersect in the same 45 stations the three did, the only
-# 1 km-exclusive station being Palacios Municipal, which the 10 km panel
-# already lacked.
+#   It scored all four grids to get one row, making the three cheap grids
+#   wait for a slot they do not need.
+#
+#   1 km is LAST in GRIDS and the script wrote once at the end, so a
+#   walltime kill would have lost exactly the row the job existed for.
+#   resolution_skill.py now writes after every grid and takes --only.
+#
+# gh-dev had 33 pending against 5 running on 20 nodes, quotes concrete start
+# times where gh quotes N/A, and caps MaxWall at 02:00:00 - which the real
+# cost fits inside. Same reasoning as vista_gate10.sh. If this is ever
+# killed at 2 h, the per-grid timing line tells you the real number; move it
+# to gh with THAT as the limit, not another guess.
+#
+# IT SCORES ONLY 1 KM, so the 25/10/5 rows in the table come from the
+# previous json and are NOT a regression check on this run. To make them one,
+# run the three on a login node first:
+#   python scripts/resolution_skill.py --only 25km aorc 5km
+# and confirm station RMSE 0.8993 / 0.9120 / 0.9318 and own-grid RMSE
+# 0.6937 / 0.7083 / 0.7515 before trusting the 1 km row beside them.
+#
+# The station intersection does not depend on --only: common_station_keys
+# reads all four panels regardless, so station RMSE stays the same quantity
+# in every row. The four panels intersect in the same 45 stations the three
+# did, the only 1 km-exclusive station being Palacios Municipal, which the
+# 10 km panel already lacked.
 #
 # DISK. predict_all caches each seed's field under .field_cache, 6.71 GB per
 # seed at 1 km, so this adds ~20 GB to the 7.1 GB already there.
@@ -68,8 +82,8 @@ done
     cp -p outputs/resolution/resolution_skill.json \
           outputs/resolution/resolution_skill.3grid.json
 
-echo "=== resolution_skill"
-$PYTHON scripts/resolution_skill.py
+echo "=== resolution_skill --only ${ONLY:-1km}"
+$PYTHON scripts/resolution_skill.py --only ${ONLY:-1km}
 echo "   exit $?"
 du -sh .field_cache
 echo "=== done $(date)"
