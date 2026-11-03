@@ -200,16 +200,43 @@ def predict_all(store: Store, arch: str, ckpt: str = "last",
     idx = [store.stored.index(n) for n in names]
     n = store.ds.sizes["time"]
     out = np.empty((n, *store.shape), "float32")
-    for k in range(n):
-        x = store.ds["input"].isel(time=k).values[idx].copy()
-        for c, nm in enumerate(names):
-            if nm not in NO_NORMALIZE:
-                x[c] = store.nz.transform(f"in::{nm}", x[c])
-        np.nan_to_num(x, copy=False)
-        with torch.no_grad():
-            y = model(torch.from_numpy(x).unsqueeze(0).to(device),
-                      {"temp"})["temp"][0, 0].cpu().numpy()
-        out[k] = store.nz.inverse("out::tmp", y)
+
+    # READ IN TIME BLOCKS, one day at a time through the model.
+    #
+    # Measured on the 1 km store (job 1117041, a GH200 node): a cold
+    # single-day read took 2975 ms against a 10 ms forward pass - the read is
+    # 300x the compute, so this loop's cost is I/O and nothing else. 77 MB in
+    # 2.975 s is 26 MB/s, far below what Lustre gives, because the store is
+    # chunked {time: 1, y: 128, x: 128}: one day is ceil(919/128) x
+    # ceil(999/128) x 21 = 1,344 separate ~57 KB chunk reads. That is
+    # small-read latency, not bandwidth, and the fix is to ask for many days
+    # in one call so zarr can fetch their chunks together.
+    #
+    # The arithmetic is UNCHANGED and deliberately so: the same bytes are
+    # read, the same channels indexed out of them, and the model still sees
+    # one day at a time at batch size 1. Batching the forward pass as well
+    # would be faster still and is not done here, because it would alter the
+    # numbers if any layer is batch-dependent, and this function's output
+    # feeds published results.
+    #
+    # Block size is in DAYS, so its memory cost scales with the grid: 77 MB
+    # per day at 1 km means 32 days is 2.5 GB, against 0.8 MB per day at
+    # 10 km. Override with DOWNSCALE_PREDICT_BLOCK on a grid finer than 1 km.
+    block = max(1, int(os.environ.get("DOWNSCALE_PREDICT_BLOCK", "32")))
+    for a0 in range(0, n, block):
+        a1 = min(a0 + block, n)
+        blk = store.ds["input"].isel(time=slice(a0, a1)).values
+        for k in range(a0, a1):
+            x = blk[k - a0][idx].copy()
+            for c, nm in enumerate(names):
+                if nm not in NO_NORMALIZE:
+                    x[c] = store.nz.transform(f"in::{nm}", x[c])
+            np.nan_to_num(x, copy=False)
+            with torch.no_grad():
+                y = model(torch.from_numpy(x).unsqueeze(0).to(device),
+                          {"temp"})["temp"][0, 0].cpu().numpy()
+            out[k] = store.nz.inverse("out::tmp", y)
+        del blk
 
     if use_cache:
         CACHE.mkdir(exist_ok=True)

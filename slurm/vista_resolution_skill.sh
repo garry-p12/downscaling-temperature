@@ -67,6 +67,19 @@ export DOWNSCALE_MAX_WORKERS=8
 export NUM_WORKERS=0      # load-bearing; see slurm/tmin_body.sh
 export PYTHONUNBUFFERED=1
 
+# THE GPU, EXPLICITLY. predict_all defaults to cpu and no call site in the
+# repo passes a device, so the first attempt at this job spent 2 h doing
+# 919 x 999 convolutions on one core while this node's GH200 idled. Measured
+# on job 1117041: forward pass 10 ms on cuda against 8822 ms on cpu.
+export DOWNSCALE_DEVICE=cuda
+
+# And the read, which is what dominates once the forward pass is 10 ms. The
+# same job measured a cold single-day read at 2975 ms - 26 MB/s, because
+# {time: 1, y: 128, x: 128} chunking makes one 1 km day 1,344 separate ~57 KB
+# reads. predict_all now fetches a block of days per call; 32 days is 2.5 GB
+# resident at this grid.
+export DOWNSCALE_PREDICT_BLOCK=32
+
 # Guard on the thing this job exists to add. A missing 1 km checkpoint would
 # otherwise let the script print the same three-grid table it printed on the
 # login node and exit 0, which looks like success.
