@@ -136,9 +136,37 @@ class Store:
         return (math.sqrt(math.log(2)) / (math.pi * math.sqrt(2))
                 * cutoff_km / self.dx_km)
 
+    @cached_property
+    def _zarr(self):
+        """The store's arrays, read WITHOUT xarray's dask graph.
+
+        Measured on the 1 km store: the same 16 days of `target` take 2.0 ms
+        per chunk through xarray with dask's synchronous scheduler and 0.3 ms
+        through zarr directly - 7x on a login node, and far worse on a compute
+        node, where `store open + truth` took 86.6 min against the 3.9 min the
+        synchronous rate predicts. The threaded scheduler issuing 107,735
+        independent chunk reads at once appears to contend on Lustre rather
+        than overlap, though that part is inferred, not measured.
+
+        zarr's own reader fetches a slice's chunks concurrently through
+        asyncio and reached 219 MB/s cold here. The bytes are the same ones:
+        verified on target and input, at 1 km and 10 km, that a direct read
+        equals xarray's to the bit including the NaN mask. That check is the
+        whole licence for this - xarray also applies CF decoding, which is a
+        no-op on these float32-with-NaN arrays and would not be on a store
+        with _FillValue or scale_factor.
+        """
+        import zarr
+        return zarr.open(str(self.path), mode="r")
+
+    def zread(self, name: str, tsl: slice | None = None) -> np.ndarray:
+        """`name`, optionally sliced on time, straight from zarr."""
+        a = self._zarr[name]
+        return a[:] if tsl is None else a[tsl]
+
     def truth(self, absolute: bool = False) -> np.ndarray:
         """(T, H, W) target field. Anomaly unless absolute=True."""
-        t = np.nan_to_num(self.ds["target"].values[:, 0]).astype("float32")
+        t = np.nan_to_num(self.zread("target")[:, 0]).astype("float32")
         return t + self.clim[self.doy] if absolute else t
 
     def coarse(self, absolute: bool = False) -> np.ndarray:
@@ -225,7 +253,7 @@ def predict_all(store: Store, arch: str, ckpt: str = "last",
     block = max(1, int(os.environ.get("DOWNSCALE_PREDICT_BLOCK", "32")))
     for a0 in range(0, n, block):
         a1 = min(a0 + block, n)
-        blk = store.ds["input"].isel(time=slice(a0, a1)).values
+        blk = store.zread("input", slice(a0, a1))
         for k in range(a0, a1):
             x = blk[k - a0][idx].copy()
             for c, nm in enumerate(names):
