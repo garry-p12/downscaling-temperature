@@ -109,9 +109,19 @@ done
 # Keep the previous answer. The script overwrites resolution_skill.json in
 # place, and the three-grid version is the only record of what the numbers
 # were before the 1 km row existed.
-[ -f outputs/resolution/resolution_skill.json ] && \
+#
+# WRITE-ONCE, and that is the whole point of the -f test. The first version
+# copied unconditionally, so the SECOND successful run copied an
+# already-four-row json over the backup and the file named 3grid stopped
+# holding three grids. A backup that the next run overwrites is not a backup.
+# Jobs 1120206 and 1120207 both completed - the gh and gh-dev copies of the
+# same work - and the second one destroyed the record the first had kept. It
+# was recoverable only because resolution_skill.prefix.json happened to exist.
+if [ -f outputs/resolution/resolution_skill.json ] && \
+   [ ! -f outputs/resolution/resolution_skill.3grid.json ]; then
     cp -p outputs/resolution/resolution_skill.json \
           outputs/resolution/resolution_skill.3grid.json
+fi
 
 echo "=== resolution_skill --only ${ONLY:-1km}"
 $PYTHON scripts/resolution_skill.py --only ${ONLY:-1km}
