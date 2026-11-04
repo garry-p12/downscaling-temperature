@@ -169,6 +169,13 @@ def main():
                 if r == 0:
                     cb.set_label("°C", fontsize=6.0)
 
+    # Built from the rows actually drawn, not typed. The sequence was
+    # hardcoded as three values and silently kept saying three after the
+    # 1 km row was added - a caption that contradicts the figure above it.
+    seq = " \u2192 ".join(
+        "%.3f" % float(np.sqrt(np.nanmean(z["rmse"][z["hold"]] ** 2)))
+        for _, z in grids)
+    finest = grids[-1][0].replace("km", " km")
     cap = (
         "%s, %s. Black box: the Austin holdout. One colour scale across all "
         "rows; rows differ only in grid.\n"
@@ -176,10 +183,10 @@ def main():
         "the amplitude and coherence numbers are measured on.\n"
         "The coarse column hardly changes, NASA POWER being ~55 km however it "
         "is interpolated. The truth AND model columns both gain\n"
-        "detail \u2014 and that is the point: the 5 km model's texture looks "
-        "right while holdout RMSE rises 0.694 \u2192 0.708 \u2192 0.752. "
+        "detail \u2014 and that is the point: the %s model's texture looks "
+        "right while holdout RMSE rises %s. "
         "Structure of the right character, not in the right place."
-    ) % (day, dates[day])
+    ) % (day, dates[day], finest, seq)
     fig.text(0.5, 0.062, cap, ha="center", va="top", fontsize=5.4,
              color=ps.GREY, linespacing=1.5)
 
