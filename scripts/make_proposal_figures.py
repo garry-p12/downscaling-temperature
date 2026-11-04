@@ -74,6 +74,49 @@ def measured_model_error():
         return {}
     return {e["tag"]: float(e["rmse_own"]) for e in json.loads(SKILL.read_text())
             if np.isfinite(e.get("rmse_own", np.nan))}
+def paired_station_step(tag_a, tag_b):
+    """Paired change in station RMSE on refining tag_a -> tag_b, with a CI.
+
+    The budget in `budget()` cannot price the last halving, because rep is
+    undefined at the reference grid. The thermometers can: they are the same
+    44 sites at every grid, so the comparison is paired and needs no budget.
+    Read from resolution_skill.json for the same reason model error is -
+    so the annotation cannot drift from the table the document quotes.
+
+    THE BOOTSTRAP IS REPRODUCED, NOT APPROXIMATED. resolution_skill.py
+    resamples stations - 5000 draws, percentile interval - from a single
+    default_rng(11) consumed across consecutive pairs IN ORDER. A normal
+    1.96*se interval here gave [-0.0102, +0.0121] against its [-0.0105,
+    +0.0113]: the same conclusion, but two different numbers for one
+    statistic in one document. So this walks the same pairs in the same order
+    off the same seed and returns the requested one, which matches to every
+    printed digit.
+
+    POSITIVE means refining made it worse. Returns None if either row is
+    absent, so the figure degrades to silence rather than to a wrong number.
+    """
+    if not SKILL.exists():
+        return None
+    rows = json.loads(SKILL.read_text())
+    tags = [e["tag"] for e in rows]
+    if tag_a not in tags or tag_b not in tags:
+        return None
+    rng = np.random.default_rng(11)
+    out = None
+    for a, b in zip(rows, rows[1:]):
+        keys = sorted(set(a.get("per_station", {}))
+                      & set(b.get("per_station", {})))
+        if len(keys) < 3:
+            continue
+        d = np.array([b["per_station"][k] - a["per_station"][k] for k in keys])
+        bs = np.array([rng.choice(d, d.size).mean() for _ in range(5000)])
+        lo, hi = np.percentile(bs, [2.5, 97.5])
+        if a["tag"] == tag_a and b["tag"] == tag_b:
+            out = dict(mean=float(d.mean()), lo=float(lo), hi=float(hi),
+                       n=len(keys))
+    return out
+
+
 # Which product anchors each grid, annotated once rather than under every tick.
 # Keyed by grid so the note lists only the grids a panel actually plots -
 # advertising a 1 km product under axes that have no 1 km point is how a
@@ -113,7 +156,22 @@ def budget(a, km):
         cell = up(block(a, f), f)
         n1 = min(a.shape[1], cell.shape[1])
         n2 = min(a.shape[2], cell.shape[2])
-        rep = float(np.sqrt(np.nanmean((a[:, :n1, :n2] - cell[:, :n1, :n2]) ** 2)))
+        # NOT MEASURABLE AT THE REFERENCE GRID. rep is the spread of native
+        # AORC values inside each target cell, and at f = 1 the target cell IS
+        # the native cell: block() and up() are both the identity there, so
+        # the difference is exactly zero and rep comes out 0.0000. That is a
+        # property of the ruler, not of the atmosphere - sub-kilometre
+        # variance is real, AORC simply cannot see it. Reporting the zero let
+        # P1 draw "representativeness (falls with resolution)" down to the
+        # axis and panel (c) score 5 km -> 1 km as a +0.0044 degC IMPROVEMENT,
+        # when the 44-station paired measurement puts that step at +0.0010
+        # [-0.0105, +0.0113] - i.e. nothing. Same failure as the flat model
+        # error this module already corrects: a plausible number that reverses
+        # the figure's conclusion. NaN here, and the row is carried as a lower
+        # bound. The genuinely sub-cell part is SUB_KM, added separately.
+        rep = (np.nan if f == 1 else
+               float(np.sqrt(np.nanmean((a[:, :n1, :n2]
+                                         - cell[:, :n1, :n2]) ** 2))))
         def gap(ref, rf):
             r = up(ref, rf)
             k1 = min(cell.shape[1], r.shape[1]); k2 = min(cell.shape[2], r.shape[2])
@@ -127,15 +185,27 @@ def budget(a, km):
 
 
 def p1(plt, rows):
-    # Only grids with a TRAINED model get a point. 2.5 km and 1 km have no
+    # Only grids with a TRAINED model get a point. 2.5 km still has no
     # measured model error, and projecting one requires assuming the rise
     # stops - which the 5 km measurement is the direct evidence against.
+    # 1 km DOES have one now (0.7609, three seeds), so it gets a point; the
+    # earlier version of this comment said it did not and is why the row was
+    # absent from the panel for longer than the measurement was.
+    #
+    # The 1 km row is a LOWER BOUND, not an estimate, because rep is NaN at
+    # the reference grid (see budget). Treating the missing term as zero is
+    # the most favourable assumption available to the finest grid, so a bound
+    # that STILL loses to 10 km is a stronger statement than an estimate
+    # would be - but it is drawn hollow and labelled, never as a measurement.
     meas = measured_model_error()
     rows = [dict(r, model=meas[r["name"]],
-                 cell=float(np.hypot(meas[r["name"]], r["rep"])),
-                 point=float(np.sqrt(meas[r["name"]] ** 2 + r["rep"] ** 2
-                                     + SUB_KM ** 2)))
+                 bound=not np.isfinite(r["rep"]),
+                 rep_eff=(0.0 if not np.isfinite(r["rep"]) else r["rep"]))
             for r in rows if r["name"] in meas]
+    for r in rows:
+        r["cell"] = float(np.hypot(r["model"], r["rep_eff"]))
+        r["point"] = float(np.sqrt(r["model"] ** 2 + r["rep_eff"] ** 2
+                                   + SUB_KM ** 2))
     if len(rows) < 2:
         print("  P1: need resolution_skill.json with >=2 grids; "
               "run scripts/resolution_skill.py")
@@ -155,6 +225,12 @@ def p1(plt, rows):
     a.set_ylabel("error (°C)")
     a.set_ylim(0, 0.85)
     a.legend(loc="center left", fontsize=5.6)
+    # The rep line stops where the ruler does. Without this note a reader
+    # sees the blue line simply end and assumes the run was incomplete.
+    for i, r in enumerate(rows):
+        if r["bound"]:
+            a.text(x[i], 0.045, "rep. not\nmeasurable\n(reference grid)",
+                   ha="center", va="bottom", fontsize=4.6, color=ps.BLUE)
     a.text(0.0, -0.34, "  |  ".join(f"{n} {ANCHOR[n]}" for n in labs
                                     if ANCHOR.get(n)),
            transform=a.transAxes, fontsize=5.0, color=ps.GREY, clip_on=False)
@@ -162,13 +238,27 @@ def p1(plt, rows):
 
     a = ax[1]
     pts = [r["point"] for r in rows]
-    a.plot(x, pts, "-o", ms=4, color=ps.BLACK)
+    solid = [i for i, r in enumerate(rows) if not r["bound"]]
+    bnd = [i for i, r in enumerate(rows) if r["bound"]]
+    a.plot([x[i] for i in solid], [pts[i] for i in solid], "-o", ms=4,
+           color=ps.BLACK)
+    # Hollow, with an upward arrow: the true value is at or above this.
+    for i in bnd:
+        a.plot([x[i]], [pts[i]], "o", ms=4, mfc="none", mec=ps.BLACK,
+               mew=0.9)
+        a.annotate("", (x[i], pts[i] + 0.085), (x[i], pts[i] + 0.012),
+                   arrowprops=dict(arrowstyle="-|>", lw=0.7, color=ps.BLACK,
+                                   shrinkA=0, shrinkB=0))
+        a.text(x[i], pts[i] + 0.10, "lower\nbound", ha="center", va="bottom",
+               fontsize=4.8)
     a.axhspan(0, SUB_KM, color=ps.GREY, alpha=.18, lw=0)
     a.text(len(rows) - 1, SUB_KM * 0.5, "sub-km + siting:\nno grid resolves it ",
            ha="right", va="center", fontsize=5.6, color=ps.GREY)
     # The marker follows the measured minimum. It used to be hardcoded to
     # index 1, which was right only because the old curve fell monotonically.
-    i10 = int(np.argmin(pts))
+    # Over MEASURED points only. A lower bound cannot win a minimum: its true
+    # value is somewhere above the marker.
+    i10 = solid[int(np.argmin([pts[i] for i in solid]))]
     a.scatter([x[i10]], [pts[i10]], s=55, facecolor="none", edgecolor=ps.ORANGE,
               lw=1.2, zorder=5)
     a.annotate("recommended", (x[i10], pts[i10]), textcoords="offset points",
@@ -179,9 +269,16 @@ def p1(plt, rows):
     ps.panel(a, "b")
 
     a = ax[2]
-    step = [pts[i] - pts[i + 1] for i in range(len(pts) - 1)]
-    names = [f"{labs[i].split(chr(10))[0]}\n→ {labs[i+1].split(chr(10))[0]}"
-             for i in range(len(pts) - 1)]
+    # Only steps the budget can actually price. A step into a lower-bound row
+    # would be read as a measured gain: with rep forced to 0 at 1 km the
+    # 5 km -> 1 km bar came out +0.0044 degC, a free improvement manufactured
+    # entirely by the ruler running out. The thermometers price that step
+    # instead, and the annotation below carries their number.
+    pairs = [(i, i + 1) for i in range(len(rows) - 1)
+             if not rows[i]["bound"] and not rows[i + 1]["bound"]]
+    step = [pts[i] - pts[j] for i, j in pairs]
+    names = [f"{labs[i].split(chr(10))[0]}\n→ {labs[j].split(chr(10))[0]}"
+             for i, j in pairs]
     # A step can now be NEGATIVE, which the old version could not express:
     # refining past 10 km costs more model error than it removes
     # representativeness. Blue where the step clears five noise floors,
@@ -200,6 +297,20 @@ def p1(plt, rows):
                ha="center", va="bottom" if sp >= 0 else "top", fontsize=6)
     a.set_xticks(np.arange(len(step))); a.set_xticklabels(names, fontsize=5.6)
     a.set_ylabel("uncertainty removed by the step (°C)")
+    # The step the budget cannot price, priced the other way. Stated as a
+    # station result and labelled as one, so it is not mistaken for a bar.
+    omitted = [i for i, r in enumerate(rows) if r["bound"]]
+    if omitted:
+        j = omitted[0]
+        st = paired_station_step(rows[j - 1]["name"], rows[j]["name"]) if j else None
+        if st:
+            sign = "worse" if st["mean"] > 0 else "better"
+            a.text(.98, .04,
+                   f"{rows[j-1]['name']} → {rows[j]['name']} not priced here\n"
+                   f"44 stations: {st['mean']:+.4f} °C {sign}\n"
+                   f"95% CI [{st['lo']:+.4f}, {st['hi']:+.4f}]",
+                   transform=a.transAxes, ha="right", va="bottom",
+                   fontsize=4.6, color=ps.GREY)
     lo, hi = min(step), max(step)
     pad = 0.35 * max(hi - lo, 0.01)
     a.set_ylim(min(lo - pad, -0.004), hi + pad)
@@ -315,10 +426,17 @@ def main():
             print(f"{r['name'].replace(chr(10),' '):<16}{r['rep']:>9.4f}"
                   f"{'-':>9}{'-':>9}{'-':>9}   no model trained")
             continue
-        cell = float(np.hypot(m, r["rep"]))
-        pt = float(np.sqrt(m ** 2 + r["rep"] ** 2 + SUB_KM ** 2))
-        print(f"{r['name'].replace(chr(10),' '):<16}{r['rep']:>9.4f}"
-              f"{m:>9.4f}{cell:>9.4f}{pt:>9.4f}")
+        bound = not np.isfinite(r["rep"])
+        rep_eff = 0.0 if bound else r["rep"]
+        cell = float(np.hypot(m, rep_eff))
+        pt = float(np.sqrt(m ** 2 + rep_eff ** 2 + SUB_KM ** 2))
+        # n/a, never 0.0000: rep is undefined at the reference grid, and the
+        # totals that follow are then lower bounds. Printing the zero is what
+        # made 1 km look like a free improvement over 5 km.
+        rep_s = "n/a" if bound else f"{r['rep']:.4f}"
+        tail = "   lower bound (rep. n/a at reference grid)" if bound else ""
+        print(f"{r['name'].replace(chr(10),' '):<16}{rep_s:>9}"
+              f"{m:>9.4f}{cell:>9.4f}{pt:>9.4f}{tail}")
     p1(plt, rows)
     p2(plt, rows, sc["structure_function"])
     p3(plt, sc)
