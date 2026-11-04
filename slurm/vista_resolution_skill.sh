@@ -43,6 +43,12 @@
 # killed at 2 h, the per-grid timing line tells you the real number; move it
 # to gh with THAT as the limit, not another guess.
 #
+# MEASURED, job 1119610 on gh-dev: every stage but the ensemble came in at
+# 0.7 min. Do NOT read that as the job being cheap - it is cheap only because
+# the three seed fields were cached first by vista_km1_cache.sh, and only
+# after the ensemble smoother was threaded. A run with a cold .field_cache
+# pays the inference again.
+#
 # IT SCORES ONLY 1 KM, so the 25/10/5 rows in the table come from the
 # previous json and are NOT a regression check on this run. To make them one,
 # run the three on a login node first:
@@ -79,6 +85,18 @@ export DOWNSCALE_DEVICE=cuda
 # reads. predict_all now fetches a block of days per call; 32 days is 2.5 GB
 # resident at this grid.
 export DOWNSCALE_PREDICT_BLOCK=32
+
+# And the ensemble, which is what dominates once BOTH of those are fixed.
+# Job 1119610 cleared the truth read, all three cached seeds and the spectrum
+# in 0.7 min each and then spent 39 min in make_full_ensemble, which builds a
+# full (8, T, 919, 999) field per seed to keep 45 station columns from it. The
+# cost is decompose_bands' per-day Gaussian: O(cells x sigma), and 1 km has
+# 99x the 10 km cells with 10x the sigma. evaluation/texture.py now threads
+# that loop over days - bit-identical, since day k depends on day k alone.
+# This node has 72 cores; the filter is memory-bandwidth bound well before it
+# runs out of them, so 32 is a ceiling that leaves the measured 3.66x-on-8
+# room to scale without thrashing.
+export DOWNSCALE_SMOOTH_WORKERS=32
 
 # Guard on the thing this job exists to add. A missing 1 km checkpoint would
 # otherwise let the script print the same three-grid table it printed on the
