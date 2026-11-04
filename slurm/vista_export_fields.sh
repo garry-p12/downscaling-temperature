@@ -16,12 +16,18 @@
 # caps ulimit -v at 8 GB per process, the same wall that stopped
 # resolution_skill.py and --build-panel.
 #
-# IT EXPORTS ALL FOUR GRIDS, not just 1 km, and that is deliberate. The day
-# set is chosen ONCE on the first grid that succeeds (25 km) and reused BY
-# DATE everywhere else, so the rows of F14 are the same four days rather than
-# merely four days each. Running 1 km alone would have no day set to inherit.
-# The three coarse grids re-export identically from cache; the cost is a
-# couple of minutes, not a reason to split the job.
+# ONLY=<prefixes> selects grids; the default is all four. The day set is
+# chosen ONCE on the first grid that succeeds and reused BY DATE everywhere
+# else, so the rows of F14 are the same four days rather than merely four
+# days each. The exporter now reads days.json back, so a partial rerun
+# inherits that set instead of choosing its own - without which a 1 km-only
+# rerun would show different days from the rows beside it, on a figure whose
+# whole claim is that its rows differ only in resolution.
+#
+# MEASURED, job 1122204: the three coarse grids took 7 min together and 1 km
+# did not finish in the remaining 23. The cost at 1 km is the per-seed offset
+# ridge over 919 x 999 x 1826, not the cached inference. Size a 1 km-only
+# rerun from that, not from the coarse grids.
 #
 # CHEAP ONLY BECAUSE THE FIELDS ARE CACHED. vista_km1_cache.sh warmed the
 # three 1 km seeds into .field_cache (6.71 GB each, 26 GB total). With a cold
@@ -47,8 +53,9 @@ for s in 1337 42 7; do
         echo "!!! checkpoints/1km_s${s}/last.pt missing - train it first"; exit 3; }
 done
 
-echo "=== export"
-$PYTHON scripts/export_resolution_fields.py --out outputs/resolution/fields
+echo "=== export ${ONLY:-all four grids}"
+$PYTHON scripts/export_resolution_fields.py --out outputs/resolution/fields \
+    ${ONLY:+--only ${ONLY}}
 echo "   exit $?"
 ls -la outputs/resolution/fields
 echo "=== done $(date)"

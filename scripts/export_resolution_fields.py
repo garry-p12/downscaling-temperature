@@ -117,19 +117,44 @@ def one_grid(tag, cfg, store_path, prefix, want_dates):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="outputs/resolution/fields")
+    ap.add_argument("--only", nargs="+", metavar="PREFIX", default=None,
+                    help="export only these grids, by checkpoint prefix. The "
+                         "others keep whatever npz they already have.")
     a = ap.parse_args()
     out = REPO / a.out
     out.mkdir(parents=True, exist_ok=True)
 
-    want = None
+    want = set(a.only or [])
+    for w in want:
+        if w not in {g[3] for g in GRIDS}:
+            ap.error("unknown grid prefix %r; expected from %s"
+                     % (w, sorted(g[3] for g in GRIDS)))
+
+    # THE DAY SET IS INHERITED, NOT RECHOSEN. It is picked once on the first
+    # grid that succeeds and then reused BY DATE, so the rows of the figure
+    # are the same four days rather than merely four days each. A partial
+    # rerun does not reach that first grid, so without this the days would be
+    # chosen on whichever grid ran - and the new row would silently show
+    # different days from the rows beside it, on a figure whose entire claim
+    # is that its rows differ only in resolution.
+    days = None
+    dj = out / "days.json"
+    if dj.exists():
+        days = json.loads(dj.read_text())
+        print("  day set inherited from %s: %s" % (dj.name, json.dumps(days)))
+
     for tag, cfg, store, prefix in GRIDS:
-        rec, want = one_grid(tag, cfg, store, prefix, want)
+        if want and prefix not in want:
+            print("  %s: not selected, keeping the existing npz" % tag)
+            continue
+        rec, days = one_grid(tag, cfg, store, prefix, days)
         if rec is None:
             continue
         f = out / ("%s.npz" % tag.replace(" ", ""))
         np.savez_compressed(f, **rec)
         print("    wrote %s  (%.1f MB)" % (f, f.stat().st_size / 1e6))
-    (out / "days.json").write_text(json.dumps(want, indent=1))
+    if days:
+        dj.write_text(json.dumps(days, indent=1))
 
 
 if __name__ == "__main__":
