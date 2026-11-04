@@ -35,6 +35,8 @@ WHY THE GAINS ARE FITTED ON TRAIN DAYS
 """
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 # Band edges in km, finest first. Each band is the detail between consecutive
@@ -49,11 +51,46 @@ def _sigma_cells(cutoff_km: float, dx_km: float) -> float:
 
 
 def _smooth(stack: np.ndarray, sigma: float) -> np.ndarray:
+    """Per-day 2-D Gaussian, with the days spread over threads.
+
+    THREADS CHANGE NOTHING ABOUT THE ANSWER. Day k's output depends on day k
+    alone, so distributing the loop reorders no arithmetic and the result is
+    bit-identical to the serial version at any worker count. That is why this
+    is threaded and not, say, approximated with an FFT: the cost had to come
+    down without any of the numbers moving.
+
+    IT IS WORTH THE MACHINERY BECAUSE THIS COST SCALES WITH RESOLUTION TWICE
+    OVER. A separable Gaussian is O(cells x sigma), and refining the grid
+    raises both factors: against the 10 km grid, 1 km has 99x the cells and
+    sigmas of 3.75/7.5/15/30 cells against 0.375/0.75/1.5/3. The ~1000x that
+    implies is the difference between an ensemble stage that takes seconds and
+    one that does not finish inside a 1 h job - measured on job 1119610, which
+    spent 39 of its 45 min here after every other stage had come in under a
+    minute.
+
+    scipy's gaussian_filter releases the GIL, so threads get the parallelism
+    without handing each worker its own copy of a stack that is 1.3 GB at
+    1 km. Processes would cost more in pickling than they return.
+    """
     from scipy.ndimage import gaussian_filter
 
     out = np.empty_like(stack)
-    for k in range(stack.shape[0]):
+    n = int(stack.shape[0])
+    workers = max(1, min(int(os.environ.get("DOWNSCALE_SMOOTH_WORKERS", "8")), n))
+
+    if workers == 1:
+        for k in range(n):
+            out[k] = gaussian_filter(stack[k], sigma, mode="nearest")
+        return out
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    def one(k):
         out[k] = gaussian_filter(stack[k], sigma, mode="nearest")
+
+    with ThreadPoolExecutor(workers) as ex:
+        for _ in ex.map(one, range(n)):
+            pass
     return out
 
 
