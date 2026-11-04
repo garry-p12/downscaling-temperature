@@ -40,6 +40,8 @@ WHY THE NOISE IS BUILT FROM SMOOTHED WHITE NOISE
 """
 from __future__ import annotations
 
+import os
+
 import numpy as np
 
 from evaluation.texture import DEFAULT_EDGES_KM, decompose_bands
@@ -155,10 +157,46 @@ def sample_error(shape, model: dict, dx_km: float, rng,
             ky = np.fft.fftfreq(hp)[:, None]
             kx = np.fft.rfftfreq(wp)[None, :]
             G = np.exp(-2.0 * (np.pi * sig) ** 2 * (ky ** 2 + kx ** 2))
-            for k in range(T):
-                w = rng.standard_normal((hp, wp))
+            # DRAWN SERIALLY, TRANSFORMED IN PARALLEL. Day k's transform
+            # depends on day k alone, so spreading the transforms over threads
+            # reorders no arithmetic - verified bit-identical with
+            # np.array_equal at this exact geometry (sigma 160, 919 x 999).
+            # The DRAW stays on one thread, and that is the load-bearing half
+            # of the split: it is what fixes which normals belong to which
+            # day. Handing the rng to the pool would reshuffle the stream and
+            # silently change the field rather than the time it takes.
+            #
+            # Blocked rather than drawing all T up front: a padded day is
+            # 1879 x 1959 float64, so holding all 365 is 10.7 GB to save
+            # nothing. A 32-day block is 0.94 GB.
+            #
+            # numpy's FFT does release the GIL, so threads apply - but this is
+            # bandwidth bound, not core bound: measured 2.09x at 4 workers and
+            # flat at 8. scipy.fft's workers= was tried and REJECTED. It is
+            # the obvious thing to reach for and it is not bit-identical here
+            # (maxdiff 2.8e-14, and slower batched), and this path feeds
+            # published numbers, so an 1e-14 drift is not worth a speedup it
+            # did not even deliver.
+            workers = max(1, min(int(os.environ.get("DOWNSCALE_SMOOTH_WORKERS",
+                                                    "8")), T))
+
+            def _day(k, w):
                 c[k] = np.fft.irfft2(np.fft.rfft2(w) * G, s=(hp, wp))[
                     pad:pad + H, pad:pad + W].astype("float32")
+
+            if workers == 1:
+                for k in range(T):
+                    _day(k, rng.standard_normal((hp, wp)))
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(workers) as ex:
+                    for k0 in range(0, T, 32):
+                        k1 = min(k0 + 32, T)
+                        ws = [rng.standard_normal((hp, wp))
+                              for _ in range(k0, k1)]
+                        for _ in ex.map(_day, range(k0, k1), ws):
+                            pass
+                        del ws
         else:
             for k in range(T):
                 w = rng.standard_normal((H + 2 * pad, W + 2 * pad)).astype("float32")
