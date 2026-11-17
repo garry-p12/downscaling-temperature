@@ -63,6 +63,11 @@ export DOWNSCALE_CONFIG_data=configs/data_sc_aorc.yaml
 
 read -r -a SEEDS <<< "${SEEDS_OVERRIDE-1337 7 42}"
 
+# LOADER_ARGS carries the DataLoader settings the caller established work on
+# this node (see vista_learning_curve.sh, which smoke-tests them first). It is
+# deliberately NOT defaulted here: an empty value means torch's own default, so
+# this body keeps behaving exactly as it did for the published arm.
+#
 # tag:since:epochs. The 1096-day arm is absent on purpose: it is aorc_s*,
 # already trained under exactly these settings, and retraining it here would
 # produce a second copy that could silently disagree with the published one.
@@ -78,6 +83,7 @@ for arm in $ARMS; do
         "$PYTHON" -u -m training.train --arch deepsd --epochs "$epochs" \
             --seed "$seed" --run-name "$tag" --zarr "$ZARR" \
             --precision "$PRECISION" --train-since "$since" \
+            ${LOADER_ARGS:-} \
             --use-channels $V2 || echo "[lc] $tag FAILED, continuing"
     done
 done
