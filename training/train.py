@@ -170,10 +170,13 @@ def main(overrides: dict) -> None:
         ppS = 1
     # Covariate ablations select a subset of the superset store's channels.
     use_ch = overrides.get("use_channels") or dcfg["dataset"].get("use_channels")
+    # train only: val and test stay whole, so every learning-curve arm is
+    # selected and judged on exactly the same days.
     train_ds = DownscaleDataset(zarr, norm, "train", patch, tcfg["seed"],
                                 holdout=holdout,
                                 holdout_mode="exclude" if holdout else None,
-                                patches_per_sample=ppS, use_channels=use_ch)
+                                patches_per_sample=ppS, use_channels=use_ch,
+                                since=overrides.get("train_since"))
     # patch=None: validate on whole fields. Patch-cropping validation would
     # break the anomaly->degC conversion (climatology is full-grid) and make
     # val metrics depend on which crops were drawn.
@@ -340,6 +343,10 @@ if __name__ == "__main__":
     ap.add_argument("--use-channels", nargs="+", default=None,
                     help="input channels to select from the store, in order "
                          "(covariate ablations); default = all stored channels")
+    ap.add_argument("--train-since", default=None,
+                    help="drop training days before this date (YYYY-MM-DD) so "
+                         "an arm trains on a shorter window. val and test are "
+                         "untouched, so arms stay comparable.")
     ap.add_argument("--zarr", default=None,
                     help="override configs/train.yaml data.zarr (e.g. a "
                          "synthetic store built by data.build_dataset)")
@@ -352,5 +359,5 @@ if __name__ == "__main__":
           "use_channels": args.use_channels, "precision": args.precision,
           "seed": args.seed, "run_name": args.run_name,
           "ssim_weight": args.ssim_weight, "pixel_loss": args.pixel_loss,
-          "num_workers": args.num_workers,
+          "num_workers": args.num_workers, "train_since": args.train_since,
           "offset_weight": args.offset_weight, "patch_size": args.patch_size})

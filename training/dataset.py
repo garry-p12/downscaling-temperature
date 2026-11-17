@@ -65,10 +65,25 @@ class DownscaleDataset(Dataset):
                  holdout: dict | None = None,
                  holdout_mode: str | None = None,
                  patches_per_sample: int = 1,
-                 use_channels: list[str] | None = None):
+                 use_channels: list[str] | None = None,
+                 since: str | None = None):
         self.ds = xr.open_zarr(zarr_path, consolidated=True)
         self.nz = Normalizer.load(norm_path)
         self.index = np.where(self.ds["split"].values == split)[0]
+        # A learning curve needs the SAME split trimmed to fewer days, not a
+        # store rebuilt with a shorter train window: rebuilding moves val and
+        # test too, and arms judged on different test years are not comparable.
+        # The trim keeps the MOST RECENT days, so every arm's window ends where
+        # val begins and the arms differ in length alone, not in how far the
+        # training data sits from the year they are scored on.
+        if since is not None:
+            keep = self.ds["time"].values[self.index] >= np.datetime64(since)
+            self.index = self.index[keep]
+            if self.index.size == 0:
+                raise ValueError(
+                    f"since={since} leaves split '{split}' with no days")
+            print(f"[dataset] split '{split}' trimmed to since={since}: "
+                  f"{self.index.size} days")
         self.patch = patch_size
         stored = self.ds["channel_in"].values.tolist()
         # A covariate ablation is then a config edit, not a dataset rebuild:
