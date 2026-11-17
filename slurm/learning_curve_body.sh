@@ -27,14 +27,24 @@
 #
 # WHY lc365x EXISTS. At fixed epochs a third of the data is also a third of the
 # gradient steps, so a gap between lc365 and the 1096-day arm has two possible
-# causes. lc365x gives the 365-day arm the same ~54.8k steps as the 1096-day
-# arm (3x the epochs over a third of the data). If lc365x closes the gap, the
-# shortfall was optimisation; if it does not, it was data.
+# causes. At batch 8 with 4 patches per day the arms run:
 #
-# COST. The published 5-seed 1096-day job fit in 01:30:00, so ~18 min per
-# 1096-day run. Scaled by days x epochs: lc365 ~6 min, lc731 ~12 min,
-# lc365x ~18 min, three seeds each = ~1.8 h. The last.pt guard below makes a
-# timeout recoverable - a resubmit picks up where this left off.
+#   aorc   548 steps/ep x 20 = 10960      lc365   182 x 20 =  3640
+#   lc731  365 steps/ep x 20 =  7300      lc365x  182 x 60 = 10920
+#
+# so lc365x matches the 1096-day arm's step count to within 0.4% while seeing
+# a third of the days. If lc365x closes the gap, the shortfall was
+# optimisation; if it does not, it was data.
+#
+# COST, MEASURED not guessed. logs/aorctrain_1025562.out timestamps four
+# consecutive 1096-day / 20-epoch seeds at 10:49, 10:25, 10:15 and 10:26, so
+# 10.4 min per seed. Scaling by days x epochs:
+#
+#   lc365    3.5 min/seed    lc731   6.9 min/seed    lc365x  10.4 min/seed
+#
+# Three seeds each is 62 min of training, ~67 with startup and scoring, which
+# is what 01:30:00 is sized against. The last.pt guard below makes a timeout
+# recoverable - a resubmit picks up where this left off.
 set -uo pipefail
 PYTHON="${PYTHON:-python}"
 PRECISION="${PRECISION:-fp32}"

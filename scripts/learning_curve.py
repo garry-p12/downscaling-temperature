@@ -14,7 +14,8 @@ THE ARMS (see slurm/learning_curve_body.sh for how they are trained)
     lc365x   365 days, 2021            60 epochs   step-matched control
 
 WHY THE CONTROL IS NOT OPTIONAL
-    At fixed epochs, a third of the data is also a third of the gradient steps.
+    At fixed epochs, a third of the data is also a third of the gradient steps
+    (aorc 10960, lc731 7300, lc365 3640; lc365x 10920, matching aorc to 0.4%).
     A gap between lc365 and aorc therefore has two candidate causes and the
     table alone cannot separate them. lc365x gives the short arm the same step
     count as the long one. If lc365x lands on aorc, the gap was optimisation

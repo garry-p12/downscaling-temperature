@@ -5,15 +5,16 @@
 #SBATCH -N 1
 #SBATCH -n 1
 #SBATCH -p gh
-#SBATCH -t 02:00:00
+#SBATCH -t 01:30:00
 #SBATCH -A ATM23014
 #
 # The learning curve at 10 km. See slurm/learning_curve_body.sh for the design
 # and the arms; this file only sets the environment the cluster needs.
 #
-# WALLTIME. 02:00:00 is both the estimate (~1.8 h for nine runs) and gh-dev's
-# MaxWall, so this job can be moved to gh-dev for backfill while it is still
-# PENDING:  scontrol update job=<id> Partition=gh-dev
+# WALLTIME. 01:30:00 against a measured ~67 min (see learning_curve_body.sh
+# for the per-seed timings it is derived from). Under gh-dev's 02:00:00
+# MaxWall, so this can be moved there for backfill while still PENDING:
+#   scontrol update job=<id> Partition=gh-dev
 # Raising the limit later is not possible on a RUNNING job, so if it does time
 # out, just resubmit - the body skips every seed whose last.pt already exists.
 #
