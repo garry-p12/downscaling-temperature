@@ -142,7 +142,16 @@ def paired(a_per, b_per, rng, n=5000):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="outputs/learning_curve")
+    # Scoring an arm costs ~5.5 min and the JSON is written only at the end, so
+    # a walltime that expires mid-run loses everything. 'last' alone is the
+    # comparable checkpoint - it is what the published arm is scored on - so it
+    # carries the whole headline table at a third of the cost, and 'best' can
+    # follow separately to answer the overfitting question.
+    ap.add_argument("--which", default="both",
+                    choices=["both", "last", "best"],
+                    help="which checkpoint(s) to score (default both)")
     args = ap.parse_args()
+    which_list = ("last", "best") if args.which == "both" else (args.which,)
     out = REPO / args.out
     out.mkdir(parents=True, exist_ok=True)
 
@@ -155,7 +164,7 @@ def main():
     print(f"panel: {len(panel)} stations on the 10 km grid")
 
     rows, results = [], {}
-    for which in ("last", "best"):
+    for which in which_list:
         for prefix, label, days, epochs in ARMS:
             t0 = time.perf_counter()
             got = one_arm(st, prefix, which)
@@ -179,7 +188,7 @@ def main():
                   f"{(time.perf_counter() - t0) / 60:.1f} min", flush=True)
             del got
 
-    for which in ("last", "best"):
+    for which in which_list:
         sel = [r for r in rows if r["which"] == which]
         if not sel:
             continue
@@ -200,7 +209,8 @@ def main():
 
     # Paired over stations, in the order the curve is read.
     rng = np.random.default_rng(11)
-    pairs = [("lc365", "lc731"), ("lc731", "aorc"), ("lc365", "lc365x")]
+    pairs = ([("lc365", "lc731"), ("lc731", "aorc"), ("lc365", "lc365x")]
+             if "last" in which_list else [])
     print("\npaired station comparison (checkpoint: last)")
     print(f"{'pair':24s}{'d RMSE':>9s}{'95% CI':>22s}{'sites':>7s}{'worse':>7s}")
     boot = []
@@ -217,10 +227,12 @@ def main():
           "  whether more days helped; the third asks whether more STEPS on\n"
           "  the same days did, which is the control on the first two.")
 
-    (out / "learning_curve.json").write_text(json.dumps(
+    name = ("learning_curve.json" if args.which == "both"
+            else f"learning_curve_{args.which}.json")
+    (out / name).write_text(json.dumps(
         dict(store=STORE, year=YEAR, seeds=list(SEEDS),
-             rows=rows, paired=boot), indent=1))
-    print(f"\nwrote {out / 'learning_curve.json'}")
+             which=args.which, rows=rows, paired=boot), indent=1))
+    print(f"\nwrote {out / name}")
 
 
 if __name__ == "__main__":
