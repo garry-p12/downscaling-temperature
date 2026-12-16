@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import multiprocessing as mp
 from pathlib import Path
 
 import torch
@@ -170,10 +171,13 @@ def main(overrides: dict) -> None:
         ppS = 1
     # Covariate ablations select a subset of the superset store's channels.
     use_ch = overrides.get("use_channels") or dcfg["dataset"].get("use_channels")
+    # train only: val and test stay whole, so every learning-curve arm is
+    # selected and judged on exactly the same days.
     train_ds = DownscaleDataset(zarr, norm, "train", patch, tcfg["seed"],
                                 holdout=holdout,
                                 holdout_mode="exclude" if holdout else None,
-                                patches_per_sample=ppS, use_channels=use_ch)
+                                patches_per_sample=ppS, use_channels=use_ch,
+                                since=overrides.get("train_since"))
     # patch=None: validate on whole fields. Patch-cropping validation would
     # break the anomaly->degC conversion (climatology is full-grid) and make
     # val metrics depend on which crops were drawn.
@@ -187,9 +191,21 @@ def main(overrides: dict) -> None:
     # value so cluster runs are unaffected.
     n_workers = tcfg["data"]["num_workers"] if overrides.get("num_workers") is None \
         else int(overrides["num_workers"])
+    # Zarr 3 serves reads through an asyncio event loop with its own threads, and
+    # the store is opened HERE, in the parent. Forking a process that holds that
+    # loop's locks hands every child a locked mutex, so the workers and the
+    # parent all sleep on the first batch and the GPU never sees a step. Diagnosed
+    # on Vista with torch 2.13.0+cu126 / zarr 3.1.6: 4 workers hung identically on
+    # three nodes, while the same run with 0 workers trained. 'spawn' gives each
+    # worker a fresh interpreter and its own loop, so nothing is inherited.
+    mp_start = overrides.get("mp_start") or tcfg["data"].get("mp_start")
+    ctx = mp.get_context(mp_start) if (mp_start and n_workers > 0) else None
+    if ctx is not None:
+        print(f"[train] dataloader workers={n_workers} start_method={mp_start}")
     train_ld = DataLoader(train_ds, batch_size=tcfg["data"]["batch_size"],
                           shuffle=True, num_workers=n_workers,
-                          drop_last=True)
+                          drop_last=True, multiprocessing_context=ctx,
+                          persistent_workers=bool(ctx) and n_workers > 0)
     val_ld = DataLoader(val_ds, batch_size=1, shuffle=False)
 
     # Derive the input width from the DATA, not configs/model.yaml. An ablation
@@ -330,6 +346,11 @@ if __name__ == "__main__":
                     help="override data.patch_size; 0 = train on full fields")
     ap.add_argument("--num-workers", type=int, default=None,
                     help="override data.num_workers (0 = load in-process)")
+    ap.add_argument("--mp-start", default=None,
+                    choices=["fork", "spawn", "forkserver"],
+                    help="start method for DataLoader workers. Use 'spawn' when "
+                         "the loader deadlocks on the first batch: zarr 3's event "
+                         "loop is not fork-safe. Unset = torch's default (fork).")
     ap.add_argument("--pixel-loss", default=None, choices=["l1", "mse", "amse"],
                     help="override loss_weights.pixel_loss")
     ap.add_argument("--precision", default=None, choices=["bf16", "fp16", "fp32"],
@@ -340,6 +361,10 @@ if __name__ == "__main__":
     ap.add_argument("--use-channels", nargs="+", default=None,
                     help="input channels to select from the store, in order "
                          "(covariate ablations); default = all stored channels")
+    ap.add_argument("--train-since", default=None,
+                    help="drop training days before this date (YYYY-MM-DD) so "
+                         "an arm trains on a shorter window. val and test are "
+                         "untouched, so arms stay comparable.")
     ap.add_argument("--zarr", default=None,
                     help="override configs/train.yaml data.zarr (e.g. a "
                          "synthetic store built by data.build_dataset)")
@@ -352,5 +377,6 @@ if __name__ == "__main__":
           "use_channels": args.use_channels, "precision": args.precision,
           "seed": args.seed, "run_name": args.run_name,
           "ssim_weight": args.ssim_weight, "pixel_loss": args.pixel_loss,
-          "num_workers": args.num_workers,
+          "num_workers": args.num_workers, "train_since": args.train_since,
+          "mp_start": args.mp_start,
           "offset_weight": args.offset_weight, "patch_size": args.patch_size})

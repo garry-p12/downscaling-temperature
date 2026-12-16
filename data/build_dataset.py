@@ -18,12 +18,30 @@ Synthetic smoke build (no downloads; exercises model+train end-to-end):
 from __future__ import annotations
 
 import argparse
+import os
 import warnings
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import xarray as xr
+
+# TACC login nodes cap how many threads a user may start. zarr v3 opens an
+# unbounded I/O pool and xarray hands reads to dask, whose default scheduler
+# opens another; together they trip the cap and the build dies with
+# "RuntimeError: can't start new thread" after the download and coarse-field
+# steps have already succeeded.
+#
+# evaluation/fields.py, data/check_store.py, data/make_context_store.py and
+# data/make_interaction_store.py all carry this guard. build_dataset - the one
+# module that reads every source in the project - did not, so exporting
+# DOWNSCALE_MAX_WORKERS appeared to work and silently did nothing here.
+if os.environ.get("DOWNSCALE_MAX_WORKERS"):
+    import dask
+    import zarr
+    zarr.config.set({"threading.max_workers":
+                     int(os.environ["DOWNSCALE_MAX_WORKERS"])})
+    dask.config.set(scheduler="synchronous")
 
 from common import Normalizer, build_target_grid, load_config
 from common.grid import TargetGrid
@@ -51,8 +69,27 @@ def assign_splits(times: pd.DatetimeIndex, time_cfg: dict) -> np.ndarray:
 # the weather is the only channel class that could reach the 46.4% space-time
 # remainder, or inform the daily bias INSIDE the held-out region rather than
 # interpolating it from outside (5.7).
+# T2M_MIN and T2M_MAX deliberately alias to the SAME channel name as T2M.
+# The channel is "the coarse temperature predictor matching this target", so a
+# Tmin store feeds the model a coarse minimum under the name coarse_tmp and
+# every downstream script, model config and figure works unchanged. Only one
+# of the three is ever present in a given store, because the target fixes
+# which one is the right predictor - pairing a daily minimum target with a
+# daily mean predictor would confound the question with a definitional offset.
+# Names for POWER parameters used as AUXILIARY channels, i.e. selected through
+# the plural `parameters` form. A parameter selected through the singular
+# `parameter` form is the store's target predictor and is always named
+# coarse_tmp instead - see load_coarse.
+#
+# Both roles exist and they need different names, which is why this cannot be
+# one lookup. The interaction stores carry coarse_tmp AND coarse_swdown
+# together, so shortwave must have its own name there; a solar-target store
+# has shortwave as its only coarse field, and training/train.py:91 does
+# ds.in_names.index("coarse_tmp"), so there it must be coarse_tmp.
 POWER_CHANNELS = {
     "T2M": "coarse_tmp",                 # degC, the existing predictor
+    "T2M_MIN": "coarse_tmp",             # for a daily-minimum target
+    "T2M_MAX": "coarse_tmp",             # for a daily-maximum target
     "WS2M": "coarse_wind",               # m/s at 2 m
     "RH2M": "coarse_rh",                 # %
     "T2MDEW": "coarse_dewpt",            # degC dewpoint
@@ -70,17 +107,39 @@ def load_coarse(cfg, tgrid: TargetGrid) -> xr.Dataset:
     `sources.power.parameters` (a list) selects which to build. It defaults to
     the single `parameter` for backward compatibility, so an existing config
     builds exactly the store it built before.
+
+    THE TWO FORMS MEAN DIFFERENT THINGS, and the channel name follows from
+    which was used:
+
+      parameter   (singular)  the one coarse field matching this store's
+                              target. Named coarse_tmp whatever it physically
+                              is, because that is the name the model config,
+                              the inherited input_channels list and
+                              training/train.py all refer to. A solar store
+                              therefore feeds shortwave as coarse_tmp.
+      parameters  (plural)    auxiliary predictors alongside the target's own.
+                              Named from POWER_CHANNELS, because several are
+                              present at once and they must be distinguishable
+                              - the interaction stores hold coarse_tmp,
+                              coarse_wind, coarse_rh, coarse_dewpt and
+                              coarse_swdown together.
+
+    Getting this wrong is quiet. A solar store built with the shortwave field
+    named coarse_swdown raises `input channel 'coarse_tmp' not found in
+    sources` only at assemble(), after the whole build has run.
     """
     from data.download_power import open_power
     from data.regrid import field_to_target
 
     src = cfg["sources"]["power"]
-    params = src.get("parameters") or [src["parameter"]]
+    plural = src.get("parameters")
+    params = plural or [src["parameter"]]
     method = cfg["dataset"].get("coarse_interp", "bilinear")
 
     out = []
     for param in params:
-        name = POWER_CHANNELS.get(param, f"coarse_{param.lower()}")
+        name = ("coarse_tmp" if not plural
+                else POWER_CHANNELS.get(param, f"coarse_{param.lower()}"))
         ds = open_power(cfg, param)
         if param not in ds:
             raise KeyError(f"'{param}' not in POWER files (have {list(ds.data_vars)})")
@@ -142,12 +201,45 @@ def _truth_aorc(cfg, tgrid: TargetGrid) -> xr.Dataset:
     from data.regrid import field_to_target
 
     src = cfg["sources"]["aorc"]
-    stores = sorted(Path(src["out_dir"]).glob("aorc_*.zarr"))
+    # *_daily.zarr, not aorc_*.zarr. download_aorc --keep-hourly writes
+    # aorc_<domain>_<year>_hourly.zarr into this same directory, and the old
+    # glob swept those up too: open_mfdataset would then combine an hourly and
+    # a daily store covering the same days, and the resample below would
+    # silently average a mixture. A truth field quietly wrong for one month is
+    # exactly the kind of error nothing downstream detects.
+    # The daily statistic is part of the target's definition, not a detail.
+    # Tmin is a different downscaling problem from Tmean - it carries 1.7x the
+    # sub-10 km structure and is driven by nocturnal drainage rather than by
+    # the mixed-layer mean - so it gets its own stores and its own config.
+    stat = src.get("daily_stat", "mean")
+    tag = "daily" if stat == "mean" else f"daily{stat}"
+    # The year must sit immediately before the tag. `aorc_*_{tag}.zarr` also
+    # matches aorc_<domain>_<year>_dswrf_{tag}.zarr, the shortwave stores the
+    # solar work added on 2026-10-17, so the glob found TEN "year stores" for
+    # a five-year record. That one is benign by luck rather than design -
+    # combine="by_coords" merges on the variable NAME, so time stays 1826 and
+    # `variables[0]` still selects temperature; the values were verified
+    # identical with and without them. But it opens and decompresses twice the
+    # data for nothing, which is enough to OOM a shared login node, and a
+    # future per-variable store that happened to reuse TMP_2maboveground would
+    # concatenate instead of merge and corrupt the target silently.
+    stores = sorted(Path(src["out_dir"]).glob(f"aorc_*_[0-9][0-9][0-9][0-9]_{tag}.zarr"))
     if not stores:
-        raise FileNotFoundError(f"No AORC zarr in {src['out_dir']}")
+        raise FileNotFoundError(
+            f"No aorc_*_{tag}.zarr in {src['out_dir']}. Build them with "
+            f"python -m data.download_aorc --stat {stat} "
+            f"(hourly stores are deliberately not matched)")
+    print(f"[aorc] truth statistic: daily {stat}, {len(stores)} year stores")
     ds = xr.open_mfdataset([str(s) for s in stores], engine="zarr",
                            combine="by_coords")
     tvar = src["variables"][0]
+    # One step per day, or the glob let something unexpected in.
+    t = pd.DatetimeIndex(ds["time"].values)
+    if len(t) and t.to_series().groupby(t.normalize()).size().max() > 1:
+        raise ValueError(
+            f"AORC stores in {src['out_dir']} have more than one step on some "
+            f"day; a sub-daily store is mixed in. Stores read: "
+            f"{[s.name for s in stores]}")
     tmp = ds[tvar].resample(time="1D").mean()
     if float(tmp.max()) > 200:  # Kelvin
         tmp = tmp - 273.15
@@ -156,11 +248,35 @@ def _truth_aorc(cfg, tgrid: TargetGrid) -> xr.Dataset:
 
 
 def _truth_prism(cfg, tgrid: TargetGrid) -> xr.Dataset:
-    """PRISM daily 4 km tmean BIL grids -> area-averaged onto the 10 km grid.
+    """PRISM daily 4 km tmean grids -> area-averaged onto the target grid.
 
-    NOTE: PRISM tmean is (tmin + tmax) / 2, not the mean of the diurnal cycle,
-    so it carries a small systematic offset relative to POWER T2M. Fine as a
-    cross-check; prefer AORC when you care about absolute bias.
+    TWO WAYS THIS PRODUCT IS NOT ON THE SAME FOOTING AS THE OTHERS, both
+    measured, both large enough to invalidate a naive comparison:
+
+    1. THE CLOCK. A PRISM daily grid covers the 24 h ENDING AT 12 UTC, while
+       POWER, AORC and a station daily mean all cover the calendar day. This
+       function labels PRISM day D with calendar day D, which is what the file
+       is named and the only thing it can do -- but the fields are then offset
+       by twelve hours, and no integer-day shift repairs a half-day offset.
+       Measured against 44 thermometers in 2023:
+
+           PRISM vs calendar-day mean       1.9963 degC
+           PRISM vs 12 UTC-window mean      0.9337
+           PRISM vs 12 UTC-window midrange  0.5467   <- its real skill
+           (AORC vs calendar-day mean       0.5736)
+
+       The same offset shows up in the domain daily mean, which disagrees with
+       AORC by 1.46 degC RMS at daily resolution and only 0.51 at monthly,
+       exactly as a window offset must.
+
+    2. THE STATISTIC. PRISM tmean is (tmin + tmax) / 2, not the mean of the
+       diurnal cycle. That is the difference between the second and third rows
+       above -- another 0.39 degC.
+
+    So a store built from this function is fine for CLIMATOLOGY and for
+    monthly or longer aggregates, and is NOT day-matched to the other
+    products. Do not score a day-matched model against it, and do not read a
+    daily PRISM-vs-AORC difference as either one's error.
     """
     import pandas as pd
 
@@ -168,22 +284,42 @@ def _truth_prism(cfg, tgrid: TargetGrid) -> xr.Dataset:
 
     src = cfg["sources"]["prism"]
     var = src["variables"][0]
-    root = Path(src["out_dir"]) / var
+    res = src["resolution"]
+    # Downloads are kept one directory per resolution: 4 km and 800 m are
+    # different products and silently mixing a few days of one into the other
+    # would be invisible in the built store.
+    root = Path(src["out_dir"]) / res / var
+    legacy = Path(src["out_dir"]) / var          # pre-split layout
+    if not root.exists() and legacy.exists():
+        root = legacy
     day_dirs = sorted(d for d in root.glob("[0-9]" * 8) if d.is_dir())
     if not day_dirs:
         raise FileNotFoundError(
             f"No PRISM {var} day folders in {root}. Run: "
-            f"python -m data.download_prism --start ... --end ...")
+            f"python -m data.download_prism --start ... --end ... --res {res}")
 
-    fields, times = [], []
+    fields, times, skipped = [], [], 0
     for d in day_dirs:
-        bils = sorted(d.glob("*.bil"))
-        if not bils:
-            print(f"[prism] no .bil in {d}, skipping")
+        # .tif FIRST: the NACSE service now ships GeoTIFF, and the old .bil-only
+        # glob silently skipped every day of a current download, leaving an
+        # empty list for xr.concat to fail on with nothing naming the cause.
+        # .bil is kept so archives downloaded before the switch still build.
+        rasters = sorted(d.glob("*.tif")) or sorted(d.glob("*.bil"))
+        if not rasters:
+            skipped += 1
             continue
-        # 'average' = area-weighted aggregation 4 km -> 10 km.
-        fields.append(raster_to_target(str(bils[0]), tgrid, "average"))
+        # 'average' = area-weighted aggregation of the 4 km source.
+        fields.append(raster_to_target(str(rasters[0]), tgrid, "average"))
         times.append(pd.Timestamp(d.name))
+    if not fields:
+        raise FileNotFoundError(
+            f"{len(day_dirs)} PRISM day folders under {root} but none held a "
+            f".tif or .bil raster")
+    if skipped:
+        print(f"[prism] {skipped}/{len(day_dirs)} day folders had no raster")
+    print("[prism] WARNING: PRISM days end at 12 UTC and tmean is "
+          "(tmin+tmax)/2; this store is NOT day-matched to POWER/AORC. "
+          "See _truth_prism.__doc__ before comparing at daily resolution.")
     da = xr.concat(fields, dim=pd.DatetimeIndex(times, name="time")).rename("tmp")
     return xr.merge([da])
 
@@ -574,10 +710,15 @@ def build_synthetic(n: int, size: int, cfg, block: int = 5
     rng = np.random.RandomState(0)
     ny = nx = size
     assert size % block == 0, f"synthetic size must be divisible by {block}"
-    y = np.arange(ny, dtype="float64") * 10000.0
-    x = np.arange(nx, dtype="float64") * 10000.0
-    tgrid = TargetGrid(crs=cfg["grid"]["target_crs"],
-                       res_m=cfg["grid"]["target_res_m"], x=x, y=y)
+    # Spacing comes from res_m, not a literal. With a hardcoded 10 km the
+    # coordinates and the declared res_m disagree the moment the config moves
+    # off 10 km, and nothing raises: regrid._affine derives its transform from
+    # res_m while _block_mean_to_target derives spacing from the coord diff, so
+    # the two silently differ by the ratio.
+    res_m = float(cfg["grid"]["target_res_m"])
+    y = np.arange(ny, dtype="float64") * res_m
+    x = np.arange(nx, dtype="float64") * res_m
+    tgrid = TargetGrid(crs=cfg["grid"]["target_crs"], res_m=res_m, x=x, y=y)
     in_names = cfg["dataset"]["input_channels"]
     tg_names = cfg["dataset"]["target_channels"]
 
@@ -673,6 +814,202 @@ def check_no_dead_channels(ds: xr.Dataset) -> None:
             f"Fix the source or drop the channel from dataset.input_channels.")
 
 
+def _zarr_version() -> str:
+    import zarr
+    return getattr(zarr, "__version__", "?")
+
+
+def assemble_streaming(coarse: xr.Dataset, truth: xr.Dataset,
+                       statics: xr.Dataset, cfg, tgrid: TargetGrid,
+                       out_zarr: str, chunks: dict,
+                       time_chunk: int = 64) -> Normalizer:
+    """assemble() + write(), without ever holding (T, C, y, x) in memory.
+
+    WHY THIS EXISTS. assemble() materialises the whole input stack with one
+    np.stack. That is 1.4 GB at 10 km and 5.7 GB at 5 km, both fine. At 1 km
+    the grid is 919 x 999 = 918,081 cells and the same array is 140.8 GB, with
+    a second copy live during the stack - so the 1 km question is not a config
+    change, it is this function.
+
+    Nothing else about the build is large. Only ONE input channel is dynamic
+    (coarse_tmp); the other twenty are statics broadcast over time and two
+    day-of-year channels. Resident cost before the stack is the single coarse
+    channel plus the truth, ~13 GB at 1 km. So the stack and the write are
+    streamed in time blocks and everything else is left exactly as it was.
+
+    EXACTNESS. This path must produce the same store as assemble() + write(),
+    or the 10 km results stop being reproducible from a clean checkout. Two
+    choices make that automatic rather than hoped for:
+
+      - climatologies come from `doy_climatology` called on the SAME
+        single-channel arrays, not from a streamed re-derivation, so there is
+        no change of summation order;
+      - the normaliser is fitted by `Normalizer.fit` reading the channels back
+        out of the finished store, so it sees byte-for-byte the values that
+        were written.
+
+    Subtracting the climatology per block is elementwise and so is identical
+    to subtracting it once over the full array.
+
+    tests/test_streaming_build.py pins the equality on a synthetic store.
+    """
+    coarse, truth = xr.align(coarse, truth, join="inner")
+    times = pd.DatetimeIndex(coarse["time"].values)
+    T = len(times)
+    ny, nx = tgrid.shape
+    in_names = cfg["dataset"]["input_channels"]
+    tg_names = cfg["dataset"]["target_channels"]
+    tchan = time_channels(times, in_names, (ny, nx))
+    split = assign_splits(times, cfg["time"])
+    doy0 = times.dayofyear.values - 1
+
+    # Materialise each source ONCE. `coarse[name].values` rebuilds the whole
+    # array on every access, so slicing it inside the block loop would pay the
+    # full cost per block instead of once.
+    dyn = {n: coarse[n].values.astype("float32") for n in in_names if n in coarse}
+    tru = {n: truth[n].values.astype("float32") for n in tg_names}
+    stat = {n: statics[n].values.astype("float32") for n in in_names
+            if n in statics}
+
+    anom = cfg.get("anomaly", {}) or {}
+    clim_vars: dict = {}
+    clim_in_for: dict = {}
+    clim_out_for: dict = {}
+    if anom.get("enabled", False):
+        train = split == "train"
+        if not train.any():
+            raise ValueError("anomaly.enabled but the train split is empty")
+        smooth = int(anom.get("smooth_days", 15))
+        c_in = doy_climatology(dyn["coarse_tmp"], times, train, smooth)
+        c_out = doy_climatology(tru["tmp"], times, train, smooth)
+        clim_in_for["coarse_tmp"] = c_in
+        clim_out_for["tmp"] = c_out
+        clim_vars = {"clim_coarse_tmp": c_in, "clim_tmp": c_out}
+        print(f"[anomaly] subtracted {smooth}-day-smoothed DOY climatology "
+              f"(fit on {int(train.sum())} train days)")
+        for nm in in_names:
+            if nm == "coarse_tmp" or not nm.startswith("coarse_"):
+                continue
+            c = doy_climatology(dyn[nm], times, train, smooth)
+            clim_in_for[nm] = c
+            clim_vars[f"clim_{nm}"] = c
+
+    # Dead-channel detection needs the global range, so it is accumulated over
+    # the blocks and asserted at the end rather than skipped.
+    lo = np.full(len(in_names), np.inf)
+    hi = np.full(len(in_names), -np.inf)
+    nfin = np.zeros(len(in_names), dtype="int64")
+
+    out = Path(out_zarr)
+    tstep = int(chunks.get("time", 32))
+    # Blocks must be a whole number of zarr chunks, or an append starts
+    # mid-chunk and every later write has to read-modify-write a partial
+    # chunk. Rounding down to a multiple keeps every append chunk-aligned.
+    time_chunk = max(tstep, (int(time_chunk) // tstep) * tstep)
+    first = True
+    for s in range(0, T, time_chunk):
+        e = min(s + time_chunk, T)
+        sl = slice(s, e)
+        n = e - s
+        d0 = doy0[sl]
+
+        inp = np.empty((n, len(in_names), ny, nx), dtype="float32")
+        for k, name in enumerate(in_names):
+            if name in dyn:
+                a = dyn[name][sl]
+            elif name in stat:
+                a = np.broadcast_to(stat[name], (n, ny, nx))
+            elif name in tchan:
+                a = tchan[name][sl]
+            else:
+                raise KeyError(f"input channel '{name}' not found in sources")
+            if name in clim_in_for:
+                a = a - clim_in_for[name][d0]
+            inp[:, k] = a
+            f = inp[:, k][np.isfinite(inp[:, k])]
+            if f.size:
+                lo[k] = min(lo[k], float(f.min()))
+                hi[k] = max(hi[k], float(f.max()))
+                nfin[k] += f.size
+
+        tgt = np.empty((n, len(tg_names), ny, nx), dtype="float32")
+        for k, name in enumerate(tg_names):
+            a = tru[name][sl]
+            if name in clim_out_for:
+                a = a - clim_out_for[name][d0]
+            tgt[:, k] = a
+
+        ds_c = _to_dataset(inp, tgt, times[sl], split[sl], in_names, tg_names,
+                           tgrid, clim_vars if first else None)
+        for v in ds_c.variables:
+            ds_c[v].encoding = {}
+        ds_c = ds_c.chunk({"time": tstep})
+        if first:
+            # Spatial chunking is OPTIONAL and defaults to the full extent, so
+            # every existing store keeps the layout it was built with. It
+            # matters only where a day is too big to decompress per training
+            # sample: at 1 km one day of input is 21 x 919 x 999 x 4 = 77 MB,
+            # and training draws 4 patches per day, so a full-extent chunk
+            # would decompress ~338 GB per epoch to use 48x48 windows of it.
+            # training/dataset.py reads only the patch window; that read is
+            # only cheap if the chunks are smaller than the window's
+            # neighbourhood, so the two changes are useless apart.
+            cy = int(chunks.get("y", ny)) or ny
+            cx = int(chunks.get("x", nx)) or nx
+            enc = {"input": {"chunks": (tstep, len(in_names), cy, cx)},
+                   "target": {"chunks": (tstep, len(tg_names), cy, cx)}}
+            # BOTH mechanisms, because neither is reliable on its own across
+            # versions. `write()` sets the layout by dask-chunking the dataset
+            # and that is what produced the shipped stores, so it is matched
+            # here; `encoding` is passed as well because it is the explicit
+            # request. zarr 3.1.6 (Vista) ignored encoding alone and wrote
+            # one-day chunks where zarr 3.2.1 (laptop) honoured it - a
+            # 32x difference in read amplification that no test caught,
+            # because the test only ran where it happened to work.
+            ds_c.to_zarr(out, mode="w", consolidated=False, encoding=enc)
+            first = False
+            got = xr.open_zarr(out)["input"].encoding.get("chunks")
+            if got is None or tuple(got) != tuple(enc["input"]["chunks"]):
+                raise RuntimeError(
+                    "zarr wrote chunks %s where %s was requested (zarr %s). "
+                    "The store would have the wrong read amplification, so "
+                    "this fails here rather than silently."
+                    % (got, enc["input"]["chunks"], _zarr_version()))
+        else:
+            ds_c.to_zarr(out, append_dim="time", consolidated=False)
+        print(f"[stream] {e}/{T} days", flush=True)
+
+    dead = [n for k, n in enumerate(in_names)
+            if n not in MAY_BE_CONSTANT and (nfin[k] == 0 or hi[k] - lo[k] == 0.0)]
+    if dead:
+        raise ValueError(
+            f"input channel(s) {dead} are constant over the whole domain and "
+            f"every timestep - they carry no information. Usual causes: a "
+            f"missing optional dependency (coastal_dist needs geopandas and "
+            f"shapely), or a source raster that does not cover the domain.")
+
+    import zarr as _zarr
+    _zarr.consolidate_metadata(str(out))
+
+    # Fitted from the finished store, channel by channel, so Normalizer.fit
+    # sees exactly the written values and the stats match fit_normalizer's.
+    nz = Normalizer()
+    dsz = xr.open_zarr(out)
+    tr = np.where(dsz["split"].values == "train")[0]
+    for i, name in enumerate(in_names):
+        if name in NO_NORMALIZE:
+            continue
+        nz.fit(f"in::{name}",
+               dsz["input"].isel(channel_in=i, time=tr).values)
+    for i, name in enumerate(tg_names):
+        nz.fit(f"out::{name}",
+               dsz["target"].isel(channel_out=i, time=tr).values)
+    nz.save(out.parent / "norm_stats.json")
+    print(f"[dataset] streamed {out} ({T} steps) and "
+          f"{out.parent / 'norm_stats.json'}")
+    return nz
+
+
 def write(ds: xr.Dataset, nz: Normalizer, out_zarr: str, chunks: dict) -> None:
     out = Path(out_zarr)
     ds = ds.chunk({"time": chunks.get("time", 32)})
@@ -685,7 +1022,8 @@ def write(ds: xr.Dataset, nz: Normalizer, out_zarr: str, chunks: dict) -> None:
 
 
 def main(synthetic: bool, n: int, size: int, norm_from: str | None = None,
-         out_zarr: str | None = None) -> None:
+         out_zarr: str | None = None, stream: bool = False,
+         time_chunk: int = 64) -> None:
     cfg = load_config("data")
     if synthetic:
         ds, _ = build_synthetic(n, size, cfg)
@@ -694,6 +1032,18 @@ def main(synthetic: bool, n: int, size: int, norm_from: str | None = None,
         coarse = load_coarse(cfg, tgrid)
         truth = load_truth(cfg, tgrid)
         statics = load_statics(cfg, tgrid, truth)
+        if stream:
+            # The streaming path writes as it goes, so there is no in-memory
+            # dataset left to normalise or check afterwards - it does both
+            # itself and returns. --norm-from is refused rather than ignored,
+            # because silently refitting would break a zero-shot transfer.
+            if norm_from:
+                raise SystemExit("--stream does not support --norm-from yet; "
+                                 "the streaming normaliser always refits")
+            assemble_streaming(coarse, truth, statics, cfg, tgrid,
+                               out_zarr or cfg["dataset"]["out_zarr"],
+                               cfg["dataset"].get("chunks", {}), time_chunk)
+            return
         ds = assemble(coarse, truth, statics, cfg, tgrid)
 
     if not synthetic:
@@ -725,5 +1075,12 @@ if __name__ == "__main__":
     ap.add_argument("--norm-from", default=None,
                     help="reuse an existing norm_stats.json instead of fitting "
                          "(required for zero-shot transfer to a new domain)")
+    ap.add_argument("--stream", action="store_true",
+                    help="write the store in time blocks instead of stacking "
+                         "the whole (T, C, y, x) array; required at 1 km, "
+                         "where that array is 140.8 GB")
+    ap.add_argument("--time-chunk", type=int, default=64,
+                    help="days per streamed block (default 64)")
     args = ap.parse_args()
-    main(args.synthetic, args.n, args.size, args.norm_from, args.out_zarr)
+    main(args.synthetic, args.n, args.size, args.norm_from, args.out_zarr,
+         args.stream, args.time_chunk)

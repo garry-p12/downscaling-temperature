@@ -1,0 +1,82 @@
+{
+ "all test days (2023)": {
+  "provenance": "out of sample",
+  "n_days": 365,
+  "rmse": {
+   "interpolated POWER": 1.4252901077270508,
+   "BCSD (quantile map)": 1.1747848987579346,
+   "lapse rate": 1.0799875585448595,
+   "DeepSD + offset": 0.7143384335347014
+  },
+  "spread_ratio": {
+   "interpolated POWER": 0.9632009863853455,
+   "BCSD (quantile map)": 1.0121723413467407,
+   "lapse rate": 0.9772067908956206,
+   "DeepSD + offset": 0.941097879556379
+  }
+ },
+ "ordinary days (IQR)": {
+  "provenance": "out of sample",
+  "n_days": 181,
+  "rmse": {
+   "interpolated POWER": 1.3238471746444702,
+   "BCSD (quantile map)": 1.141204595565796,
+   "lapse rate": 1.0587135438078925,
+   "DeepSD + offset": 0.7555555678410605
+  },
+  "spread_ratio": {
+   "interpolated POWER": 0.9192788004875183,
+   "BCSD (quantile map)": 0.9422354102134705,
+   "lapse rate": 0.9246325608598446,
+   "DeepSD + offset": 0.9000781483022469
+  }
+ },
+ "hottest 5% (2023)": {
+  "provenance": "out of sample",
+  "n_days": 19,
+  "rmse": {
+   "interpolated POWER": 1.7008821964263916,
+   "BCSD (quantile map)": 1.0517354011535645,
+   "lapse rate": 0.7746824934262746,
+   "DeepSD + offset": 0.487269393095219
+  },
+  "spread_ratio": {
+   "interpolated POWER": 1.0099525451660156,
+   "BCSD (quantile map)": 1.1755369901657104,
+   "lapse rate": 0.9863169080989229,
+   "DeepSD + offset": 0.9187199435622363
+  }
+ },
+ "coldest 5% (2023)": {
+  "provenance": "out of sample",
+  "n_days": 19,
+  "rmse": {
+   "interpolated POWER": 1.0911390781402588,
+   "BCSD (quantile map)": 1.17508065700531,
+   "lapse rate": 1.225863918919306,
+   "DeepSD + offset": 0.6352631781958706
+  },
+  "spread_ratio": {
+   "interpolated POWER": 0.978234589099884,
+   "BCSD (quantile map)": 1.0075846910476685,
+   "lapse rate": 1.0012925516106521,
+   "DeepSD + offset": 1.0383375353737867
+  }
+ },
+ "Uri, 10-20 Feb 2021": {
+  "provenance": "spatial holdout, train year",
+  "n_days": 11,
+  "rmse": {
+   "interpolated POWER": 1.8271642923355103,
+   "BCSD (quantile map)": 1.4559255838394165,
+   "lapse rate": 1.701687284435558,
+   "DeepSD + offset": 0.7555441575536008
+  },
+  "spread_ratio": {
+   "interpolated POWER": 0.9048203825950623,
+   "BCSD (quantile map)": 0.9365760684013367,
+   "lapse rate": 0.9090336337337813,
+   "DeepSD + offset": 1.0028813924898146
+  }
+ }
+}

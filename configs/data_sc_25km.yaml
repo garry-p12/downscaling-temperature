@@ -1,0 +1,21 @@
+# South-Central store at 25 km, AORC truth.
+#
+# 25 km is NEX-GDDP's native spacing and the default the City already has.
+# This project only ever trained at 10 km, so the proposal's central question
+# - what does the city gain by going finer - was answered from information
+# content rather than from models at each grid. This store supplies the
+# coarse end of that comparison.
+#
+# Usage:
+#   DOWNSCALE_CONFIG_data=configs/data_sc_25km.yaml python -m data.build_dataset
+extends: data_sc_super
+
+truth_source: "aorc"
+
+grid:
+  target_res_m: 25000
+
+dataset:
+  out_zarr: "data_store_sc/km25/dataset.zarr"
+  chunks:
+    time: 1

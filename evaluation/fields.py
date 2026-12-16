@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+from functools import cached_property
 from pathlib import Path
 
 import numpy as np
@@ -87,16 +88,85 @@ class Store:
         self.i_test = np.where(self.split == "test")[0]
         self.times = pd.DatetimeIndex(self.ds["time"].values)
         self.doy = self.times.dayofyear.values - 1
-        self.clim = self.ds["clim_tmp"].values
-        self.clim_coarse = self.ds["clim_coarse_tmp"].values
+
+    # LAZY, and that is not a micro-optimisation. Each climatology is
+    # (366, y, x) float32: 13 MB at 10 km but 1.35 GB at 1 km, and loading
+    # both in __init__ cost 2.7 GB before any caller asked for them. A login
+    # node caps ulimit -v at 8 GB, so `station_panel --build-panel`, which
+    # only ever touches land and box, died in zstd decompression on the 1 km
+    # store. Nothing else changes: every call site reads these as attributes.
+    @cached_property
+    def clim(self) -> np.ndarray:
+        """Day-of-year climatology of the target, degC, fitted on train years."""
+        return self.ds["clim_tmp"].values
+
+    @cached_property
+    def clim_coarse(self) -> np.ndarray:
+        """The same for the interpolated coarse input."""
+        return self.ds["clim_coarse_tmp"].values
 
     @property
     def shape(self):
         return self.land.shape
 
+    @property
+    def res_m(self) -> float:
+        """Target cell size in metres, from the config this store was built with."""
+        return float(self.cfg["grid"]["target_res_m"])
+
+    @property
+    def dx_km(self) -> float:
+        """Target cell size in km.
+
+        Every spectral and high-pass quantity in this repo is a distance, and
+        a distance only becomes a number of cells once you know this. Pass it
+        explicitly rather than letting a 10.0 default stand in: at 5 km the
+        default silently reports every wavelength 2x too coarse, and the curve
+        keeps its shape, so nothing looks wrong.
+        """
+        return self.res_m / 1000.0
+
+    def sigma_cells(self, cutoff_km: float) -> float:
+        """Gaussian sigma, in CELLS, whose high-pass half-amplitude is cutoff_km.
+
+        Half-AMPLITUDE, not half-power: the filter is applied to the field, and
+        the figures quote the sd of what it leaves behind.
+        """
+        import math
+        return (math.sqrt(math.log(2)) / (math.pi * math.sqrt(2))
+                * cutoff_km / self.dx_km)
+
+    @cached_property
+    def _zarr(self):
+        """The store's arrays, read WITHOUT xarray's dask graph.
+
+        Measured on the 1 km store: the same 16 days of `target` take 2.0 ms
+        per chunk through xarray with dask's synchronous scheduler and 0.3 ms
+        through zarr directly - 7x on a login node, and far worse on a compute
+        node, where `store open + truth` took 86.6 min against the 3.9 min the
+        synchronous rate predicts. The threaded scheduler issuing 107,735
+        independent chunk reads at once appears to contend on Lustre rather
+        than overlap, though that part is inferred, not measured.
+
+        zarr's own reader fetches a slice's chunks concurrently through
+        asyncio and reached 219 MB/s cold here. The bytes are the same ones:
+        verified on target and input, at 1 km and 10 km, that a direct read
+        equals xarray's to the bit including the NaN mask. That check is the
+        whole licence for this - xarray also applies CF decoding, which is a
+        no-op on these float32-with-NaN arrays and would not be on a store
+        with _FillValue or scale_factor.
+        """
+        import zarr
+        return zarr.open(str(self.path), mode="r")
+
+    def zread(self, name: str, tsl: slice | None = None) -> np.ndarray:
+        """`name`, optionally sliced on time, straight from zarr."""
+        a = self._zarr[name]
+        return a[:] if tsl is None else a[tsl]
+
     def truth(self, absolute: bool = False) -> np.ndarray:
         """(T, H, W) target field. Anomaly unless absolute=True."""
-        t = np.nan_to_num(self.ds["target"].values[:, 0]).astype("float32")
+        t = np.nan_to_num(self.zread("target")[:, 0]).astype("float32")
         return t + self.clim[self.doy] if absolute else t
 
     def coarse(self, absolute: bool = False) -> np.ndarray:
@@ -112,19 +182,42 @@ class Store:
 
 
 def predict_all(store: Store, arch: str, ckpt: str = "last",
-                device: str = "cpu", use_cache: bool = True) -> np.ndarray:
+                device: str | None = None, use_cache: bool = True) -> np.ndarray:
     """(T, H, W) model output in ANOMALY degC for every day in the store.
 
     Cached on (checkpoint bytes-mtime, store path, ckpt tag). The estimator in
     5.7 is fit on the train split, so the train days are needed too — this is
     deliberately the whole store, not the test split.
+
+    DEVICE DEFAULTS TO CPU AND THAT IS NOT AN OVERSIGHT HERE, though it was
+    one everywhere else: no call site in the repo has ever passed a device, so
+    every field in .field_cache was produced on one CPU core at batch size 1.
+    That is unnoticeable at 10 km (9,300 cells) and survivable at 5 km
+    (37,000), but 1 km is 918,081 cells, and resolution_skill.py timed out at
+    2 h on a GPU node without finishing the first of three seeds while the
+    GPU was idle.
+
+    So the device is now selectable, and selectable ONLY, via
+    DOWNSCALE_DEVICE. It is not auto-detected, because the cache key does not
+    include the device: conv fp32 differs in the last bits between CPU and
+    GPU, so auto-selecting cuda would mean any future cache purge silently
+    recomputes the published 10 km fields on different hardware than the ones
+    they were published from. Keeping cpu as the default makes every existing
+    cached array a hit and every existing number reproducible; set
+    DOWNSCALE_DEVICE=cuda for a grid whose fields do not exist yet.
     """
+    device = device or os.environ.get("DOWNSCALE_DEVICE", "cpu")
     path = REPO / "checkpoints" / arch / f"{ckpt}.pt"
     if not path.exists():
         raise FileNotFoundError(path)
 
+    # Grid shape is part of the key. Without it, rebuilding a store at a
+    # different resolution under the same path with the same day count returns
+    # the previous resolution's cached array — the right dtype, the right
+    # length, and entirely the wrong field.
     key = hashlib.sha1(
-        f"{path}:{path.stat().st_mtime_ns}:{store.path}:{store.ds.sizes['time']}"
+        f"{path}:{path.stat().st_mtime_ns}:{store.path}:"
+        f"{store.ds.sizes['time']}:{store.shape[0]}x{store.shape[1]}"
         .encode()).hexdigest()[:16]
     cached = CACHE / f"{arch}_{ckpt}_{key}.npy"
     if use_cache and cached.exists():
@@ -135,20 +228,59 @@ def predict_all(store: Store, arch: str, ckpt: str = "last",
     idx = [store.stored.index(n) for n in names]
     n = store.ds.sizes["time"]
     out = np.empty((n, *store.shape), "float32")
-    for k in range(n):
-        x = store.ds["input"].isel(time=k).values[idx].copy()
-        for c, nm in enumerate(names):
-            if nm not in NO_NORMALIZE:
-                x[c] = store.nz.transform(f"in::{nm}", x[c])
-        np.nan_to_num(x, copy=False)
-        with torch.no_grad():
-            y = model(torch.from_numpy(x).unsqueeze(0).to(device),
-                      {"temp"})["temp"][0, 0].cpu().numpy()
-        out[k] = store.nz.inverse("out::tmp", y)
+
+    # READ IN TIME BLOCKS, one day at a time through the model.
+    #
+    # Measured on the 1 km store (job 1117041, a GH200 node): a cold
+    # single-day read took 2975 ms against a 10 ms forward pass - the read is
+    # 300x the compute, so this loop's cost is I/O and nothing else. 77 MB in
+    # 2.975 s is 26 MB/s, far below what Lustre gives, because the store is
+    # chunked {time: 1, y: 128, x: 128}: one day is ceil(919/128) x
+    # ceil(999/128) x 21 = 1,344 separate ~57 KB chunk reads. That is
+    # small-read latency, not bandwidth, and the fix is to ask for many days
+    # in one call so zarr can fetch their chunks together.
+    #
+    # The arithmetic is UNCHANGED and deliberately so: the same bytes are
+    # read, the same channels indexed out of them, and the model still sees
+    # one day at a time at batch size 1. Batching the forward pass as well
+    # would be faster still and is not done here, because it would alter the
+    # numbers if any layer is batch-dependent, and this function's output
+    # feeds published results.
+    #
+    # Block size is in DAYS, so its memory cost scales with the grid: 77 MB
+    # per day at 1 km means 32 days is 2.5 GB, against 0.8 MB per day at
+    # 10 km. Override with DOWNSCALE_PREDICT_BLOCK on a grid finer than 1 km.
+    block = max(1, int(os.environ.get("DOWNSCALE_PREDICT_BLOCK", "32")))
+    for a0 in range(0, n, block):
+        a1 = min(a0 + block, n)
+        blk = store.zread("input", slice(a0, a1))
+        for k in range(a0, a1):
+            x = blk[k - a0][idx].copy()
+            for c, nm in enumerate(names):
+                if nm not in NO_NORMALIZE:
+                    x[c] = store.nz.transform(f"in::{nm}", x[c])
+            np.nan_to_num(x, copy=False)
+            with torch.no_grad():
+                y = model(torch.from_numpy(x).unsqueeze(0).to(device),
+                          {"temp"})["temp"][0, 0].cpu().numpy()
+            out[k] = store.nz.inverse("out::tmp", y)
+        del blk
 
     if use_cache:
         CACHE.mkdir(exist_ok=True)
-        np.save(cached, out)
+        # Write then rename, never write in place. np.save straight to `cached`
+        # leaves a truncated .npy if the process dies mid-write - a slurm
+        # timeout, a scancel, an OOM kill - and the next run finds a file where
+        # it expects one. np.load at least raises on a truncated header rather
+        # than returning short data, but the failure then points at the cache
+        # instead of at whatever actually died. os.replace is atomic within a
+        # filesystem, so the cache only ever holds complete arrays.
+        tmp = cached.with_suffix(f".{os.getpid()}.tmp.npy")
+        try:
+            np.save(tmp, out)
+            os.replace(tmp, cached)
+        finally:
+            tmp.unlink(missing_ok=True)
     return out
 
 

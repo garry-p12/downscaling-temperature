@@ -1,0 +1,19 @@
+# 5 km store, holdout moved to the north region.
+#
+# §13 showed the structural constraints reproduce off Austin at 10 km. The
+# refinement penalty (10 km -> 5 km significantly worse at the stations) is
+# the newest and most load-bearing claim and is still a single-region result.
+# This is the pairing that tests it: the same region held out at both
+# resolutions, so the paired station comparison is within-region.
+#
+# Shares the existing data_store_sc/km5 store - the holdout is applied from
+# this config at train and evaluation time, so no rebuild is needed.
+extends: data_sc_5km
+
+holdout:
+  name: north
+  lon_min: -99.4
+  lon_max: -97.8
+  lat_min: 33.0
+  lat_max: 34.3
+  buffer_deg: 1.0

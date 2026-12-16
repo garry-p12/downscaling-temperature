@@ -105,7 +105,8 @@ def _configure_dask() -> None:
     print("[aorc] dask: synchronous scheduler (login-node thread limit)")
 
 
-def main(start: str, end: str, keep_hourly: bool) -> None:
+def main(start: str, end: str, keep_hourly: bool,
+         stat: str = "mean") -> None:
     _configure_dask()
     cfg = load_config("data")
     src = cfg["sources"]["aorc"]
@@ -115,7 +116,15 @@ def main(start: str, end: str, keep_hourly: bool) -> None:
 
     t0, t1 = pd.Timestamp(start), pd.Timestamp(end)
     for year in range(t0.year, t1.year + 1):
-        tag = "hourly" if keep_hourly else "daily"
+        tag = "hourly" if keep_hourly else (
+            "daily" if stat == "mean" else f"daily{stat}")
+        # A non-temperature variable gets its own filename. Without this a
+        # solar or wind store would be written to aorc_<domain>_<year>_daily
+        # and silently overwrite the temperature one that every existing
+        # result depends on.
+        var0 = src["variables"][0]
+        if var0 != "TMP_2maboveground":
+            tag = f"{var0.split('_')[0].lower()}_{tag}"
         out_path = out_dir / f"aorc_{name}_{year}_{tag}.zarr"
         lo = max(t0, pd.Timestamp(f"{year}-01-01"))
         hi = min(t1, pd.Timestamp(f"{year}-12-31 23:00"))
@@ -134,7 +143,12 @@ def main(start: str, end: str, keep_hourly: bool) -> None:
             continue
 
         if not keep_hourly:
-            ds = ds.resample(time="1D").mean()
+            # Reduce while streaming. A year of hourly AORC over this domain is
+            # ~3.7 GB and we only ever want a daily statistic from it, so the
+            # min/max variants cost the same download as the mean rather than
+            # 18 GB of intermediate storage.
+            r = ds.resample(time="1D")
+            ds = {"mean": r.mean, "min": r.min, "max": r.max}[stat]()
         ds = ds.astype("float32")
 
         ny, nx = ds.sizes["lat"], ds.sizes["lon"]
@@ -165,5 +179,8 @@ if __name__ == "__main__":
     ap.add_argument("--end", required=True)
     ap.add_argument("--keep-hourly", action="store_true",
                     help="write raw hourly instead of the daily mean (~50x bigger)")
+    ap.add_argument("--stat", default="mean", choices=["mean", "min", "max"],
+                    help="daily statistic; min/max land in *_dailymin.zarr etc "
+                         "so they never collide with the mean stores")
     args = ap.parse_args()
-    main(args.start, args.end, args.keep_hourly)
+    main(args.start, args.end, args.keep_hourly, args.stat)
